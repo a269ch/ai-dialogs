@@ -48,6 +48,7 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Validate release tag
         if: github.event_name == 'workflow_dispatch'
+        shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
