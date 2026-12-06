@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to build
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -11,6 +17,7 @@ permissions:
 jobs:
   build-release:
     name: Build Release Binary (${{ matrix.target }})
+    if: github.event_name != 'workflow_dispatch' || matrix.target == 'x86_64-apple-darwin'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -24,7 +31,7 @@ jobs:
             target: aarch64-apple-darwin
             artifact_name: ai-dialogs
             asset_name: ai-dialogs-macos-arm64.tar.gz
-          - os: macos-13
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             artifact_name: ai-dialogs
             asset_name: ai-dialogs-macos-x86_64.tar.gz
@@ -35,9 +42,20 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Validate release tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
       - name: Build target
         run: cargo build --release --target ${{ matrix.target }}
       - name: Package Linux / macOS
@@ -54,4 +72,5 @@ jobs:
       - name: Upload Release Asset
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
           files: ${{ matrix.asset_name }}
