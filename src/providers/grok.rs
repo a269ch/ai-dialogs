@@ -63,6 +63,10 @@ impl DialogueProvider for GrokProvider {
         Some(self.base_dir.clone())
     }
 
+    fn count_dialogues(&self) -> usize {
+        self.collect_session_files().len()
+    }
+
     fn list_dialogues(&self) -> Result<Vec<DialogueItem>> {
         let mut items = Vec::new();
         for path in self.collect_session_files() {
@@ -118,7 +122,6 @@ impl DialogueProvider for GrokProvider {
         let sessions = self.sessions_dir();
         fs::create_dir_all(&sessions)?;
         let session_file = sessions.join(format!("{}.json", new_id));
-        let mut file = File::create_new(&session_file)?;
         let obj = json!({
             "id": new_id,
             "title": dialogue.title,
@@ -127,7 +130,9 @@ impl DialogueProvider for GrokProvider {
             "model": dialogue.metadata.model,
             "messages": dialogue.messages,
         });
-        writeln!(file, "{}", serde_json::to_string_pretty(&obj)?)?;
+        let mut bytes = Vec::new();
+        writeln!(&mut bytes, "{}", serde_json::to_string_pretty(&obj)?)?;
+        crate::atomic::write_new_file_atomic(&session_file, &bytes)?;
         Ok(new_id)
     }
 }

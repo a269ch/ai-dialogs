@@ -3,7 +3,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::markdown::ast::{AlertType, MarkdownBlock, parse_markdown_blocks};
-use crate::markdown::syntax::{RE_INLINE, compute_table_widths, keywords_for_lang};
+use crate::markdown::syntax::{CodeTokenKind, RE_INLINE, compute_table_widths, tokenize_code_line};
 
 pub fn render_markdown_tui(text: &str, max_width: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -428,55 +428,49 @@ fn split_string_to_fit(text: &str, max_w: usize) -> Vec<String> {
 }
 
 fn highlight_code_line_tui(line: &str, lang: &str) -> Vec<Span<'static>> {
-    let keywords = keywords_for_lang(lang);
-    if keywords.is_empty() {
-        return vec![Span::styled(
-            line.to_string(),
-            Style::default().fg(Color::White),
-        )];
-    }
-
-    let mut spans = Vec::new();
-    let mut cur_word = String::new();
-
-    let flush_word = |word: &str, spans: &mut Vec<Span<'static>>| {
-        if keywords.contains(&word) {
-            spans.push(Span::styled(
-                word.to_string(),
-                Style::default()
+    tokenize_code_line(line, lang)
+        .into_iter()
+        .map(|(kind, text)| {
+            let style = match kind {
+                CodeTokenKind::Text => Style::default().fg(Color::White),
+                CodeTokenKind::Keyword => Style::default()
                     .fg(Color::LightBlue)
                     .add_modifier(Modifier::BOLD),
-            ));
-        } else if word.starts_with('"') || word.starts_with('\'') {
-            spans.push(Span::styled(
-                word.to_string(),
-                Style::default().fg(Color::Green),
-            ));
-        } else {
-            spans.push(Span::styled(
-                word.to_string(),
-                Style::default().fg(Color::White),
-            ));
-        }
-    };
+                CodeTokenKind::String => Style::default().fg(Color::Green),
+                CodeTokenKind::Number => Style::default().fg(Color::LightMagenta),
+                CodeTokenKind::Comment => Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
+            };
+            Span::styled(text.to_string(), style)
+        })
+        .collect()
+}
 
-    for ch in line.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            cur_word.push(ch);
-        } else {
-            if !cur_word.is_empty() {
-                flush_word(&cur_word, &mut spans);
-                cur_word.clear();
-            }
-            spans.push(Span::styled(
-                ch.to_string(),
-                Style::default().fg(Color::White),
-            ));
-        }
-    }
-    if !cur_word.is_empty() {
-        flush_word(&cur_word, &mut spans);
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    spans
+    #[test]
+    fn fenced_json_and_indented_code_receive_code_styles() {
+        let fenced = render_markdown_tui("~~~json\n{\"ok\": true, \"count\": 42}\n~~~", 60);
+        let spans: Vec<_> = fenced.iter().flat_map(|line| &line.spans).collect();
+        assert!(
+            spans
+                .iter()
+                .any(|span| { span.content == "true" && span.style.fg == Some(Color::LightBlue) })
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| { span.content == "42" && span.style.fg == Some(Color::LightMagenta) })
+        );
+
+        let indented = render_markdown_tui("    return 42;", 60);
+        assert!(
+            indented.iter().flat_map(|line| &line.spans).any(|span| {
+                span.content == "return" && span.style.fg == Some(Color::LightBlue)
+            })
+        );
+    }
 }

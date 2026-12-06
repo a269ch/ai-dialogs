@@ -29,12 +29,8 @@ impl UniversalProvider {
     }
 
     pub fn export_to_file(dialogue: &CanonicalDialogue, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = File::create_new(path)?;
-        serde_json::to_writer_pretty(file, dialogue)?;
-        Ok(())
+        let bytes = serde_json::to_vec_pretty(dialogue)?;
+        crate::atomic::write_new_file_atomic(path, &bytes)
     }
 
     pub fn import_from_file(path: &Path) -> Result<CanonicalDialogue> {
@@ -55,6 +51,20 @@ impl DialogueProvider for UniversalProvider {
 
     fn base_dir(&self) -> Option<PathBuf> {
         Some(self.base_dir.clone())
+    }
+
+    fn count_dialogues(&self) -> usize {
+        fs::read_dir(&self.base_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry.path().is_file()
+                            && entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     fn list_dialogues(&self) -> Result<Vec<DialogueItem>> {
@@ -131,8 +141,7 @@ impl DialogueProvider for UniversalProvider {
                 .get_or_insert_with(|| dialogue.id.clone());
         }
         let bytes = serde_json::to_vec_pretty(&imported)?;
-        let mut file = File::create_new(file_path)?;
-        std::io::Write::write_all(&mut file, &bytes)?;
+        crate::atomic::write_new_file_atomic(&file_path, &bytes)?;
         Ok(new_id)
     }
 }

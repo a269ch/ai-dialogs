@@ -47,11 +47,10 @@ pub fn parse_markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
         let line = lines[i];
         let trimmed = line.trim();
 
-        if trimmed.starts_with("```") {
-            let lang = trimmed.trim_start_matches('`').trim();
+        if let Some((fence, fence_len, lang)) = opening_fence(trimmed) {
             let mut code_lines = Vec::new();
             i += 1;
-            while i < lines.len() && !lines[i].trim().starts_with("```") {
+            while i < lines.len() && !is_closing_fence(lines[i].trim(), fence, fence_len) {
                 code_lines.push(lines[i]);
                 i += 1;
             }
@@ -60,6 +59,28 @@ pub fn parse_markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
             }
             blocks.push(MarkdownBlock::CodeBlock {
                 lang,
+                lines: code_lines,
+            });
+            continue;
+        }
+
+        if is_indented_code(line) {
+            let mut code_lines = Vec::new();
+            let mut blank_lines = Vec::new();
+            while i < lines.len() {
+                if is_indented_code(lines[i]) {
+                    code_lines.append(&mut blank_lines);
+                    code_lines.push(strip_code_indent(lines[i]));
+                    i += 1;
+                } else if lines[i].trim().is_empty() {
+                    blank_lines.push("");
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            blocks.push(MarkdownBlock::CodeBlock {
+                lang: "",
                 lines: code_lines,
             });
             continue;
@@ -189,6 +210,36 @@ pub fn parse_markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
     blocks
 }
 
+fn opening_fence(line: &str) -> Option<(char, usize, &str)> {
+    let fence = line.chars().next()?;
+    if fence != '`' && fence != '~' {
+        return None;
+    }
+    let fence_len = line.chars().take_while(|ch| *ch == fence).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let rest = &line[fence_len..];
+    Some((fence, fence_len, rest.trim()))
+}
+
+fn is_closing_fence(line: &str, fence: char, min_len: usize) -> bool {
+    let fence_len = line.chars().take_while(|ch| *ch == fence).count();
+    fence_len >= min_len && line[fence_len..].trim().is_empty()
+}
+
+fn is_indented_code(line: &str) -> bool {
+    line.starts_with('\t') || line.starts_with("    ")
+}
+
+fn strip_code_indent(line: &str) -> &str {
+    if let Some(rest) = line.strip_prefix('\t') {
+        rest
+    } else {
+        line.strip_prefix("    ").unwrap_or(line)
+    }
+}
+
 fn parse_numbered_item(line: &str) -> Option<(&str, &str)> {
     let dot_pos = line.find(". ")?;
     let num_part = &line[..=dot_pos];
@@ -236,5 +287,22 @@ mod tests {
 
         let res2 = parse_numbered_item("not a number");
         assert_eq!(res2, None);
+    }
+
+    #[test]
+    fn test_parse_tilde_and_indented_code_blocks() {
+        let blocks = parse_markdown_blocks("~~~json\n{\"ok\": true}\n~~~\n\n    let answer = 42;");
+        assert!(matches!(
+            &blocks[0],
+            MarkdownBlock::CodeBlock {
+                lang: "json",
+                lines
+            } if lines == &vec!["{\"ok\": true}"]
+        ));
+        assert!(matches!(
+            &blocks[2],
+            MarkdownBlock::CodeBlock { lang: "", lines }
+                if lines == &vec!["let answer = 42;"]
+        ));
     }
 }

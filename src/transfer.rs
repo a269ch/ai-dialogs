@@ -69,11 +69,37 @@ impl TransferEngine {
         dialogue_id: &str,
         dest_path: &Path,
     ) -> Result<()> {
+        Self::export_file_in_range(registry, source_agent, dialogue_id, dest_path, None)
+    }
+
+    pub fn export_file_in_range(
+        registry: &ProviderRegistry,
+        source_agent: AgentKind,
+        dialogue_id: &str,
+        dest_path: &Path,
+        range: Option<&crate::date_range::DateRange>,
+    ) -> Result<()> {
         let source_provider = registry.get(source_agent).ok_or_else(|| {
             AppError::General(format!("Source provider not found: {}", source_agent))
         })?;
 
-        let dialogue = source_provider.load_canonical(dialogue_id)?;
+        let mut dialogue = source_provider.load_canonical(dialogue_id)?;
+        if let Some(range) = range {
+            let mut undated = 0;
+            dialogue.messages.retain(|message| {
+                match range.includes(message.timestamp.as_deref()) {
+                    Some(included) => included,
+                    None => {
+                        undated += 1;
+                        false
+                    }
+                }
+            });
+            range.ensure_nonempty(dialogue.messages.len(), undated)?;
+            let tags = dialogue.metadata.tags.get_or_insert_default();
+            tags.push(format!("export-date-range:{}", range.label()));
+            tags.push(format!("export-skipped-undated:{undated}"));
+        }
         UniversalProvider::export_to_file(&dialogue, dest_path)?;
         Ok(())
     }

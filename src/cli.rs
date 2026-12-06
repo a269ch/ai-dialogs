@@ -6,12 +6,15 @@ use crate::canonical::AgentKind;
 use crate::cleaner::format_bytes;
 use crate::error::{AppError, Result};
 use crate::markdown::ansi::render_ansi;
-use crate::models::{ActiveItemJson, DialogueItem, DialogueStoreJson, TrashItemJson};
+use crate::models::{
+    ActiveItemJson, DialogueItem, DialogueStoreJson, TrashItemJson, canonical_steps,
+};
 use crate::providers::{ProviderRegistry, resolve_dialogue};
 use crate::storage::DialogueStore;
 use crate::transfer::TransferEngine;
 
 #[derive(Parser, Debug)]
+#[command(group(clap::ArgGroup::new("export_action").args(["export", "export_json"]).multiple(true)))]
 #[command(
     name = "ai-dialogs",
     author,
@@ -42,6 +45,21 @@ pub struct Cli {
     pub view: Option<String>,
 
     #[arg(
+        short = 'o',
+        long = "open",
+        value_name = "ID",
+        help = "Open and resume dialogue in terminal CLI"
+    )]
+    pub open: Option<String>,
+
+    #[arg(
+        long = "resume",
+        value_name = "ID",
+        help = "Resume dialogue in terminal CLI (alias for --open)"
+    )]
+    pub resume: Option<String>,
+
+    #[arg(
         short = 'd',
         long = "delete",
         value_name = "ID",
@@ -65,6 +83,35 @@ pub struct Cli {
     )]
     pub export: Option<String>,
 
+    #[arg(
+        long = "export-tool-details",
+        value_parser = ["full", "compact"],
+        default_value = "full",
+        help = "Include full tool data in Markdown exports or omit it (full|compact)"
+    )]
+    pub export_tool_details: String,
+
+    #[arg(
+        long = "show-tool-details",
+        help = "Show tool arguments and results when viewing a dialogue"
+    )]
+    pub show_tool_details: bool,
+
+    #[arg(long = "date", value_name = "DATE_OR_RANGE", requires = "export_action",
+        value_parser = parse_export_date,
+        conflicts_with_all = ["list", "trash", "json", "providers", "transfer", "import_json", "delete", "restore", "empty_trash", "clean_empty", "open", "resume", "session_arg"],
+        help = "Export one day YYYY-MM-DD or inclusive YYYY-MM-DD..YYYY-MM-DD, using message timestamps")]
+    pub export_date: Option<crate::date_range::DateRange>,
+
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "export",
+        conflicts_with = "export_json",
+        help = "Markdown export destination (must not already exist)"
+    )]
+    pub output: Option<std::path::PathBuf>,
+
     #[arg(long = "clean-empty", help = "Clean all empty sessions (0 messages)")]
     pub clean_empty: bool,
 
@@ -84,7 +131,7 @@ pub struct Cli {
         short = 'p',
         long = "provider",
         value_name = "AGENT",
-        help = "Filter by AI agent provider (agy, claude, codex, grok, universal, all)"
+        help = "Filter by AI agent provider (agy, claude, codex, grok, universal, copilot, opencode, all)"
     )]
     pub provider: Option<String>,
 
@@ -104,14 +151,14 @@ pub struct Cli {
     #[arg(
         long = "from",
         value_name = "AGENT",
-        help = "Source agent for transfer (default: agy)"
+        help = "Source agent for transfer (default: selected --provider or agy)"
     )]
     pub from_agent: Option<String>,
 
     #[arg(
         long = "to",
         value_name = "AGENT",
-        help = "Target agent for transfer (agy, claude, codex, grok, universal)"
+        help = "Target agent for transfer (agy, claude, codex, grok, universal, copilot, opencode)"
     )]
     pub to_agent: Option<String>,
 
@@ -128,6 +175,18 @@ pub struct Cli {
         help = "Import dialogue from Universal JSON file"
     )]
     pub import_json: Option<String>,
+
+    #[arg(
+        help = "Session ID or command ('open <ID>', 'resume <ID>', or direct ID)",
+        value_name = "COMMAND_OR_ID"
+    )]
+    pub session_arg: Option<String>,
+
+    #[arg(
+        help = "Target session ID if command was specified",
+        value_name = "TARGET_ID"
+    )]
+    pub session_target: Option<String>,
 }
 
 impl Cli {
@@ -135,6 +194,9 @@ impl Cli {
         self.list
             || self.trash
             || self.view.is_some()
+            || self.open.is_some()
+            || self.resume.is_some()
+            || self.session_arg.is_some()
             || self.delete.is_some()
             || self.restore.is_some()
             || self.export.is_some()
@@ -160,9 +222,58 @@ fn prompt_user(prompt: &str) -> bool {
     }
 }
 
+fn parse_export_date(value: &str) -> std::result::Result<crate::date_range::DateRange, String> {
+    crate::date_range::DateRange::parse(value).map_err(|error| error.to_string())
+}
+
 pub fn handle_cli(cli: &Cli, store: &mut DialogueStore) {
+    if (cli.export_date.is_some() || cli.output.is_some())
+        && cli.export_json.is_none()
+        && cli.view.is_some()
+    {
+        eprintln!("For Markdown export use --export ID, not --view ID");
+        process::exit(1);
+    }
     let registry = ProviderRegistry::new();
     let provider_filter = cli_result(parse_provider_filter(cli.provider.as_deref()));
+
+    let positional_view = if let Some(ref arg) = cli.session_arg {
+        if arg == "view" {
+            if cli.session_target.is_none() {
+                eprintln!("Error: Specify dialogue ID to view.");
+                process::exit(1);
+            }
+            cli.session_target.as_deref()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let view_id = cli.view.as_deref().or(positional_view);
+
+    let positional_resume = if let Some(ref arg) = cli.session_arg {
+        if arg == "open" || arg == "resume" {
+            if cli.session_target.is_none() {
+                eprintln!("Error: Specify dialogue ID to open/resume.");
+                process::exit(1);
+            }
+            cli.session_target.as_deref()
+        } else if arg != "view" {
+            Some(arg.as_str())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let resume_id = cli
+        .open
+        .as_deref()
+        .or(cli.resume.as_deref())
+        .or(positional_resume);
 
     if cli.providers {
         println!();
@@ -173,26 +284,38 @@ pub fn handle_cli(cli: &Cli, store: &mut DialogueStore) {
             "PROVIDER", "STATUS", "SESSIONS", "PATH"
         );
         println!("{}", "─".repeat(88));
-        for kind in AgentKind::ALL {
-            if let Some(p) = registry.get(kind) {
-                let status = if p.is_available() {
-                    "available"
-                } else {
-                    "not found"
-                };
-                let count = p.list_dialogues().map(|v| v.len()).unwrap_or(0);
-                let path_str = p
-                    .base_dir()
-                    .map(|pb| pb.display().to_string())
-                    .unwrap_or_else(|| "N/A".to_string());
-                println!(
-                    "{:<18} {:<12} {:<10} {:<45}",
-                    p.display_name(),
-                    status,
-                    count,
-                    path_str
-                );
-            }
+        let provider_rows: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = AgentKind::ALL
+                .iter()
+                .filter_map(|kind| registry.get(*kind).map(|provider| (*kind, provider)))
+                .map(|(kind, provider)| {
+                    scope.spawn(move || {
+                        (
+                            kind,
+                            provider.display_name(),
+                            provider.is_available(),
+                            provider.count_dialogues(),
+                            provider
+                                .base_dir()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| "N/A".to_string()),
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        });
+        for (_kind, name, available, count, path_str) in provider_rows {
+            println!(
+                "{:<18} {:<12} {:<10} {:<45}",
+                name,
+                if available { "available" } else { "not found" },
+                count,
+                path_str
+            );
         }
         println!("{}", "─".repeat(88));
         println!();
@@ -209,7 +332,9 @@ pub fn handle_cli(cli: &Cli, store: &mut DialogueStore) {
             Some(t) => t,
             None => {
                 eprintln!("Error: Target agent (--to <AGENT>) must be specified.");
-                eprintln!("Available agents: agy, claude, codex, grok, universal");
+                eprintln!(
+                    "Available agents: agy, claude, codex, grok, universal, copilot, opencode"
+                );
                 process::exit(1);
             }
         };
@@ -218,7 +343,7 @@ pub fn handle_cli(cli: &Cli, store: &mut DialogueStore) {
             Some(k) => k,
             None => {
                 eprintln!(
-                    "Invalid source agent '{}'. Available: agy, claude, codex, grok, universal",
+                    "Invalid source agent '{}'. Available: agy, claude, codex, grok, universal, copilot, opencode",
                     from_str
                 );
                 process::exit(1);
@@ -229,7 +354,7 @@ pub fn handle_cli(cli: &Cli, store: &mut DialogueStore) {
             Some(k) => k,
             None => {
                 eprintln!(
-                    "Invalid target agent '{}'. Available: agy, claude, codex, grok, universal",
+                    "Invalid target agent '{}'. Available: agy, claude, codex, grok, universal, copilot, opencode",
                     to_str
                 );
                 process::exit(1);
@@ -294,7 +419,7 @@ pub fn handle_cli(cli: &Cli, store: &mut DialogueStore) {
             }))),
             None => provider_filter,
         };
-        let export_id = match cli.view.as_deref().or(cli.export.as_deref()) {
+        let export_id = match view_id.or(cli.export.as_deref()) {
             Some(id) => id,
             None => {
                 eprintln!("Error: Specify dialogue ID to export via -v <ID> or -e <ID>");
@@ -307,11 +432,12 @@ pub fn handle_cli(cli: &Cli, store: &mut DialogueStore) {
                 eprintln!("Dialogue '{}' not found.", export_id);
                 process::exit(1)
             });
-        match TransferEngine::export_file(
+        match TransferEngine::export_file_in_range(
             &registry,
             item.agent,
             &item.id,
             std::path::Path::new(path_str),
+            cli.export_date.as_ref(),
         ) {
             Ok(()) => {
                 println!(
@@ -329,6 +455,7 @@ pub fn handle_cli(cli: &Cli, store: &mut DialogueStore) {
 
     if cli.json {
         let inventory = cli_result(registry.list_dialogues(provider_filter));
+        store.refresh_trash();
         let active_items: Vec<ActiveItemJson> = inventory
             .iter()
             .map(|it| ActiveItemJson {
@@ -375,6 +502,7 @@ pub fn handle_cli(cli: &Cli, store: &mut DialogueStore) {
     }
 
     if cli.trash {
+        store.refresh_trash();
         let items: Vec<_> = store
             .trash_items
             .iter()
@@ -396,13 +524,36 @@ pub fn handle_cli(cli: &Cli, store: &mut DialogueStore) {
         return;
     }
 
-    if let Some(ref view_id) = cli.view {
+    if let Some(id) = resume_id {
+        let item = cli_result(resolve_cli_item(&registry, store, id, provider_filter));
+        if item.is_in_trash {
+            eprintln!("Dialogue '{}' is in trash. Restore it before resuming.", id);
+            process::exit(1);
+        }
+        println!(
+            "Resuming {} session '{}'...",
+            item.agent.display_name(),
+            item.id
+        );
+        match crate::launcher::run_interactive(&item) {
+            Ok(status) => {
+                process::exit(status.code().unwrap_or(1));
+            }
+            Err(e) => {
+                eprintln!("Error resuming dialogue: {}", e);
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(view_id) = view_id {
         let item = cli_result(resolve_cli_item(&registry, store, view_id, provider_filter));
-        cli_view_item(store, &item, item.is_in_trash);
+        cli_view_item(store, &item, item.is_in_trash, cli.show_tool_details);
         return;
     }
 
     if let Some(ref restore_id) = cli.restore {
+        store.refresh_trash();
         let item = cli_result(resolve_dialogue(
             &store.trash_items,
             restore_id,
@@ -431,6 +582,7 @@ pub fn handle_cli(cli: &Cli, store: &mut DialogueStore) {
     }
 
     if cli.empty_trash {
+        store.refresh_trash();
         let items: Vec<_> = store
             .trash_items
             .iter()
@@ -466,7 +618,23 @@ pub fn handle_cli(cli: &Cli, store: &mut DialogueStore) {
             export_id,
             provider_filter,
         ));
-        let path = cli_result(store.export_to_markdown(&item, None));
+        let steps = registry
+            .get(item.agent)
+            .and_then(|provider| provider.load_canonical(&item.id).ok())
+            .map(|dialogue| canonical_steps(&dialogue))
+            .unwrap_or_else(|| store.load_conversation_steps(&item));
+        let tool_export_mode = if cli.export_tool_details == "compact" {
+            crate::models::ToolExportMode::Compact
+        } else {
+            crate::models::ToolExportMode::Full
+        };
+        let path = cli_result(store.export_to_markdown_steps_in_range_with_mode(
+            &item,
+            cli.output.as_deref(),
+            cli.export_date.as_ref(),
+            steps,
+            tool_export_mode,
+        ));
         println!("Dialogue exported to: {}", path.display());
         return;
     }
@@ -566,7 +734,7 @@ fn parse_provider_filter(value: Option<&str>) -> Result<Option<AgentKind>> {
         Some(value) if value.trim().eq_ignore_ascii_case("all") => Ok(None),
         Some(value) => AgentKind::parse_str(value).map(Some).ok_or_else(|| {
             AppError::General(format!(
-                "Invalid provider '{}'. Available: agy, claude, codex, grok, universal, all",
+                "Invalid provider '{}'. Available: agy, claude, codex, grok, universal, copilot, opencode, all",
                 value
             ))
         }),
@@ -582,13 +750,14 @@ fn cli_result<T>(result: Result<T>) -> T {
 
 fn resolve_cli_item(
     registry: &ProviderRegistry,
-    store: &DialogueStore,
+    store: &mut DialogueStore,
     id: &str,
     filter: Option<AgentKind>,
 ) -> Result<DialogueItem> {
     if let Some((_, item)) = registry.find_dialogue_in(id, filter)? {
         return Ok(item);
     }
+    store.refresh_trash();
     resolve_dialogue(&store.trash_items, id, filter)?
         .cloned()
         .ok_or_else(|| AppError::NotFound(id.to_string()))
@@ -708,11 +877,47 @@ pub fn cli_view(store: &DialogueStore, conv_id: &str) {
         process::exit(1);
     };
 
-    cli_view_item(store, item, in_trash);
+    cli_view_item(store, item, in_trash, false);
 }
 
-pub fn cli_view_item(store: &DialogueStore, item: &DialogueItem, in_trash: bool) {
-    let steps = store.load_conversation_steps(item);
+pub fn cli_view_item(
+    store: &DialogueStore,
+    item: &DialogueItem,
+    in_trash: bool,
+    show_tool_details: bool,
+) {
+    let mut item = item.clone();
+    let steps = if !in_trash && item.agent != AgentKind::Antigravity {
+        ProviderRegistry::new()
+            .get(item.agent)
+            .and_then(|provider| provider.load_canonical(&item.id).ok())
+            .map(|dialogue| canonical_steps(&dialogue))
+            .unwrap_or_else(|| store.load_conversation_steps(&item))
+    } else {
+        store.load_conversation_steps(&item)
+    };
+    item.user_msgs_count = steps.iter().filter(|step| step.role == "user").count();
+    item.model_msgs_count = steps
+        .iter()
+        .filter(|step| matches!(step.role.as_str(), "assistant" | "tool_call"))
+        .count();
+    item.total_steps = steps.len();
+    item.is_empty = steps.is_empty();
+    item.size_bytes = steps
+        .iter()
+        .map(|step| {
+            step.content.len()
+                + step
+                    .tool_calls
+                    .iter()
+                    .map(|call| {
+                        call.name.len()
+                            + call.args.len()
+                            + call.result.as_ref().map_or(0, |result| result.len())
+                    })
+                    .sum::<usize>()
+        })
+        .sum::<usize>() as u64;
     let term_width = terminal_size_cols().unwrap_or(85);
     let render_w = term_width.min(100);
 
@@ -747,8 +952,9 @@ pub fn cli_view_item(store: &DialogueStore, item: &DialogueItem, in_trash: bool)
 
     for step in &steps {
         let role = &step.role;
-        let time_str = if !step.time.is_empty() {
-            format!(" [{}]", step.time)
+        let timestamp = step.display_timestamp();
+        let time_str = if !timestamp.is_empty() {
+            format!(" [{timestamp}]")
         } else {
             String::new()
         };
@@ -775,16 +981,45 @@ pub fn cli_view_item(store: &DialogueStore, item: &DialogueItem, in_trash: bool)
             println!("{}", render_ansi(&step.content, render_w));
             println!();
         } else if role == "tool_call" && !step.content.is_empty() {
-            println!("{}", render_ansi(&step.content, render_w));
+            if show_tool_details {
+                let result = crate::cleaner::format_tool_payload_for_display(&step.content);
+                println!("{}", render_ansi(&result, render_w));
+            } else {
+                println!(
+                    "── TOOL OUTPUT ({} bytes hidden; pass --show-tool-details)",
+                    step.content.len()
+                );
+            }
             println!();
         }
         for tc in &step.tool_calls {
-            println!("\x1b[0;33m  [🛠️ Tool Call: {}]{}\x1b[0m", tc.name, time_str);
-            if !tc.args.is_empty() {
-                println!("{}", tc.args);
-            }
-            if let Some(result) = &tc.result {
-                println!("{}", render_ansi(result, render_w));
+            let detail_hint = if show_tool_details {
+                String::new()
+            } else {
+                " [details hidden; use --show-tool-details]".to_string()
+            };
+            println!(
+                "\x1b[0;33m  [🛠️ Tool Call: {}]{}{}\x1b[0m",
+                tc.name, time_str, detail_hint
+            );
+            if show_tool_details {
+                if !tc.args.is_empty() {
+                    println!("```json");
+                    println!(
+                        "{}",
+                        crate::cleaner::format_tool_payload_for_display(&tc.args)
+                    );
+                    println!("```");
+                }
+                if let Some(result) = &tc.result {
+                    println!("\x1b[0;36m  [Tool Result]\x1b[0m");
+                    println!("```text");
+                    println!(
+                        "{}",
+                        crate::cleaner::format_tool_payload_for_display(result)
+                    );
+                    println!("```");
+                }
             }
             println!();
         }

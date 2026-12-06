@@ -25,7 +25,7 @@ pub fn draw_app(f: &mut Frame, app: &mut App) {
     }
 
     if app.show_help {
-        draw_help_popup(f);
+        draw_help_popup(f, app);
     }
 
     if let Some(ref dialog) = app.confirm {
@@ -48,6 +48,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
         .split(f.area());
 
     draw_header(f, app, chunks[0]);
+    app.list_page_size = usize::from(chunks[1].height.saturating_sub(1)).max(1);
     draw_list(f, app, chunks[1]);
     draw_status_bar(f, app, chunks[2]);
 }
@@ -108,14 +109,14 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
                 .fg(Color::LightGreen)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("] (P) | Sort: [", Style::default().fg(Color::DarkGray)),
+        Span::styled("] (a) | Sort: [", Style::default().fg(Color::DarkGray)),
         Span::styled(
             app.sort_mode.as_str(),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("] (O)", Style::default().fg(Color::DarkGray)),
+        Span::styled("] (S)", Style::default().fg(Color::DarkGray)),
     ];
 
     if !app.search_query.is_empty() {
@@ -132,23 +133,6 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         filter_line_spans.push(Span::styled(
             "\" (Esc to reset)",
             Style::default().fg(Color::DarkGray),
-        ));
-    }
-
-    let left_w: usize = filter_line_spans
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum();
-    let quit_hint = " [?] Help | [Q] Quit ";
-    let quit_w = UnicodeWidthStr::width(quit_hint);
-    if width > left_w + quit_w {
-        let pad = width - (left_w + quit_w);
-        filter_line_spans.push(Span::styled(" ".repeat(pad), Style::default()));
-        filter_line_spans.push(Span::styled(
-            quit_hint,
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
         ));
     }
 
@@ -196,6 +180,8 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     if items.is_empty() {
         let empty_msg = if is_trash {
             "Trash is empty (no deleted dialogues). Press [Tab] to return."
+        } else if app.is_loading_dialogues() {
+            "Loading dialogues from providers..."
         } else {
             "No dialogues found. Adjust filter or search query."
         };
@@ -272,6 +258,12 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                 crate::canonical::AgentKind::Universal => Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
+                crate::canonical::AgentKind::Copilot => Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+                crate::canonical::AgentKind::Opencode => Style::default()
+                    .fg(Color::LightYellow)
+                    .add_modifier(Modifier::BOLD),
             }
         };
 
@@ -330,8 +322,6 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
-    let width = area.width as usize;
-
     if app.is_searching {
         let prompt = format!(" Search keyword or ID: {}█", app.search_input);
         let p = Paragraph::new(prompt).style(
@@ -344,21 +334,23 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
+    let regions = Layout::horizontal([Constraint::Min(0), Constraint::Length(9)]).split(area);
+    let width = regions[0].width as usize;
     let status_left = format!(" {} ", app.status_msg);
     let keys = if app.is_trash_view() {
         if width >= 105 {
-            " [Enter] Read | [U] Restore | [D] Delete permanently | [C] Empty trash | [Tab] Active | [Q] Quit "
+            " [Enter] Read | [U] Restore | [d] Delete permanently | [C] Empty trash | [t] Active | [Q] Quit "
         } else if width >= 80 {
-            " [Enter] Read | [U] Restore | [D] Delete | [Tab] Active | [?] Help | [Q] Quit "
+            " [Enter] Read | [U] Restore | [d] Delete | [t] Active | [Q] Quit "
         } else {
-            " [Enter] Read | [U] Restore | [D] Delete | [Q] Quit "
+            " [Enter] Read | [U] Restore | [d] Delete | [Q] Quit "
         }
-    } else if width >= 115 {
-        " [Enter] Read | [Space] Mark | [M] Migrate | [P] Agent | [D] Trash | [/] Search | [E] Export | [Q] Quit "
-    } else if width >= 85 {
-        " [Enter] Read | [M] Migrate | [P] Agent | [D] Trash | [/] Search | [?] Help | [Q] Quit "
+    } else if width >= 120 {
+        " [Enter] Read | [O] Resume | [Space] Mark | [M] Migrate | [a] Agent | [S] Sort | [d] Trash | [/] Search | [Q] Quit "
+    } else if width >= 95 {
+        " [Enter] Read | [O] Resume | [M] Migrate | [a] Agent | [d] Trash | [/] Search | [Q] Quit "
     } else {
-        " [Enter] Read | [M] Migrate | [P] Agent | [Q] Quit "
+        " [Enter] Read | [O] Resume | [M] Migrate | [Q] Quit "
     };
 
     let left_w = UnicodeWidthStr::width(status_left.as_str());
@@ -384,7 +376,11 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     ]);
 
     let p = Paragraph::new(status_line);
-    f.render_widget(p, area);
+    f.render_widget(p, regions[0]);
+    f.render_widget(
+        Paragraph::new(" [?] Help").style(Style::default().fg(Color::Black).bg(Color::White)),
+        regions[1],
+    );
 }
 
 fn draw_viewer(f: &mut Frame, app: &mut App) {
@@ -419,7 +415,8 @@ fn draw_viewer(f: &mut Frame, app: &mut App) {
     };
     let short_id: String = viewer.item.id.chars().take(8).collect();
     let head_left = format!(
-        " 📖 {}{} | Page {}/{} ({}%) | X:{}{}",
+        " Date: {} | {}{} | Line {}/{} ({}%) | X:{}{}",
+        viewer.date_label(),
         short_id,
         trash_tag,
         viewer.scroll_y + 1,
@@ -430,9 +427,9 @@ fn draw_viewer(f: &mut Frame, app: &mut App) {
     );
 
     let head_right = if is_trash {
-        " [↑/↓/←/→] Scroll | [U] Restore | [D] Delete permanently | [Q] Back "
+        " [↑/↓/←/→] Scroll | [U] Restore | [d] Delete permanently | [?] Help | [Q] Back "
     } else {
-        " [↑/↓/←/→] Scroll | [/] Search | [u/m] Jump | [E] Export | [Q] Back "
+        " [↑/↓/←/→] Scroll | [/] Search | [u/a] Jump | [?] Help | [Q] Back "
     };
 
     let left_w = UnicodeWidthStr::width(head_left.as_str());
@@ -499,8 +496,13 @@ fn draw_viewer(f: &mut Frame, app: &mut App) {
             .unwrap_or("N/A");
 
         let topic_short: String = viewer.item.topic.chars().take(45).collect();
-        let foot_text = format!(" Dialogue: {} | Log: {} ", topic_short, log_name);
-        let foot_right = " [Q / Esc] Back ";
+        let foot_text = format!(
+            " {}[G] Last | [/] Search | n/N | [?] Help | E Export | Q Back | Dialogue: {} | Log: {} ",
+            viewer.search_status(),
+            topic_short,
+            log_name
+        );
+        let foot_right = " [O] Resume | [Q / Esc] Back ";
         let left_w = UnicodeWidthStr::width(foot_text.as_str());
         let right_w = UnicodeWidthStr::width(foot_right);
         let pad = (size.width as usize).saturating_sub(left_w + right_w);
@@ -523,6 +525,63 @@ fn draw_viewer(f: &mut Frame, app: &mut App) {
             ),
         ]);
         f.render_widget(Paragraph::new(foot_line), chunks[2]);
+    }
+    if viewer.export_mode_prompt || viewer.export_input.is_some() {
+        let area = centered_rect_fixed(78, 13, size);
+        let lines = if viewer.export_mode_prompt {
+            vec![
+                Line::from("F: Full export — include tool arguments and results."),
+                Line::from("C: Compact export — keep calls, omit tool details."),
+                Line::from("Binary payloads are shown as markers while viewing."),
+                Line::from("Choose F or C; Esc: cancel."),
+            ]
+        } else {
+            let input = viewer.export_input.as_deref().unwrap_or_default();
+            let selection = if input.trim().is_empty() {
+                format!("Selected: {} (whole dialogue)", viewer.steps.len())
+            } else if let Ok(range) = crate::date_range::DateRange::parse(input) {
+                let selected = viewer
+                    .steps
+                    .iter()
+                    .filter(|step| range.includes(step.timestamp.as_deref()) == Some(true))
+                    .count();
+                let undated = viewer
+                    .steps
+                    .iter()
+                    .filter(|step| range.includes(step.timestamp.as_deref()).is_none())
+                    .count();
+                format!("Selected: {selected} | Undated: {undated}")
+            } else {
+                "Enter a date or date range".into()
+            };
+            vec![
+                Line::from(format!("Date: {input}█")),
+                Line::from("YYYY-MM-DD or YYYY-MM-DD..YYYY-MM-DD"),
+                Line::from("Both dates included; recorded timezone."),
+                Line::from("Empty = whole dialogue."),
+                Line::from("Undated messages excluded from ranges."),
+                Line::from(Span::styled(selection, Style::default().fg(Color::Cyan))),
+                Line::from("Enter: export Markdown | Esc: cancel"),
+            ]
+        };
+        let mut lines = lines;
+        if !viewer.export_mode_prompt {
+            lines.push(Line::from(Span::styled(
+                viewer.export_error.clone().unwrap_or_default(),
+                Style::default().fg(Color::Red),
+            )));
+        }
+        f.render_widget(Clear, area);
+        f.render_widget(
+            Paragraph::new(lines)
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .title(" Export dialogue ")
+                        .borders(Borders::ALL),
+                ),
+            area,
+        );
     }
 }
 
@@ -602,13 +661,13 @@ fn draw_confirm_popup(f: &mut Frame, message: &str, is_destructive: bool) {
         Line::from(""),
         Line::from(vec![
             Span::styled(
-                "       [ Yes (Y / Enter) ]",
+                " [y/Y] Yes",
                 Style::default()
                     .fg(Color::Green)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "       [ No (N / Esc) ]",
+                "  [Enter/n/Esc] No",
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ),
         ]),
@@ -618,114 +677,84 @@ fn draw_confirm_popup(f: &mut Frame, message: &str, is_destructive: bool) {
     f.render_widget(p, area);
 }
 
-fn draw_help_popup(f: &mut Frame) {
-    let area = centered_rect_fixed(78, 25, f.area());
-    f.render_widget(Clear, area);
-
+fn draw_help_popup(f: &mut Frame, app: &mut App) {
+    let list = [
+        "LIST (uppercase keys require Shift)",
+        "Up/k Down/j: move",
+        "b/PgUp f/PgDn: page",
+        "g/Home G/End: first/last",
+        "Enter/v/V: read dialogue",
+        "Space: mark; A: mark all",
+        "o/O: resume; m/M: migrate",
+        "a: agent; s/S: sort",
+        "Tab: cycle filter; t/T: trash",
+        "/ or Ctrl+F: search",
+        "Esc: clear filter (not quit)",
+        "e/E: export WHOLE dialogue",
+        "For a date range: Enter, then e",
+        "u/U: restore selected trash item",
+        "d/x/X: delete selected item",
+        "D: delete visible marked items",
+        "C: clean empty / empty trash",
+        "Deletion: y/Y yes; Enter no",
+        "R/F5: reload from disk",
+        "?/F1/h/H: help; q/Q: quit",
+        "Ctrl+C: quit from any screen",
+    ];
+    let viewer = [
+        "CHAT (uppercase keys require Shift)",
+        "Arrows or h/j/k/l: scroll",
+        "b/PgUp f/PgDn/Space: page",
+        "g/Home G/End: first/last",
+        "Ctrl+End: last; 0: left edge",
+        "u: next user (also in trash)",
+        "a/A/m/M: next assistant",
+        "/ or Ctrl+F: search",
+        "Enter: apply; Esc: cancel input",
+        "Empty search: clear highlights",
+        "n/N: next/previous match",
+        "t/T: toggle tool detail visibility",
+        "e/E: choose full/compact export, then date/range",
+        "o/O: resume (active only)",
+        "U: restore (trash only)",
+        "d/x/X: delete this dialogue",
+        "Deletion: y/Y yes; Enter no",
+        "?/F1: help",
+        "q/Q/Esc: back to list",
+        "Ctrl+C: quit from any screen",
+    ];
+    let lines = if app.viewer.is_some() {
+        &viewer[..]
+    } else {
+        &list[..]
+    };
+    let area = centered_rect_fixed(60, lines.len() as u16 + 3, f.area());
     let block = Block::default()
-        .title(Span::styled(
-            " 📖 AI Dialogue Manager Shortcuts ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ))
+        .title(" Keyboard help ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan));
-
-    let help_lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            "  ↑ / k, ↓ / j     : Navigate dialogue list",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  PgUp, PgDn       : Page up / down",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  Home / End / g/G : Jump to top / bottom",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  Enter / v / r    : Open dialogue (Markdown, tables, syntax highlighting)",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  Space            : Mark / unmark dialogue [✓]",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  a / A            : Select all / deselect all",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  t / T            : Toggle Trash / Active dialogues view",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  u / U            : Restore dialogue from trash (in trash view)",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  d / x            : Move to trash / Delete permanently (in trash view)",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  b / D            : Batch delete marked dialogues",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  c / C            : Empty trash (in trash view) / Purge empty sessions",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  / or s           : Search by ID or keyword",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  Esc              : Reset search / close popup",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  Tab / f          : Cycle filter (All/User/Subagent/Empty/Marked/Trash)",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  p / P            : Cycle agent filter (All/AGY/Claude/Codex/Grok/Universal)",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  m / M            : Transfer / migrate selected dialogue to another agent",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  o / O            : Cycle sort order (Newest/Oldest/Size/Messages)",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  e / E            : Export dialogue to Markdown file",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  R / F5           : Reload dialogues from disk",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            "  q / Q            : Quit application",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Press any key to close help...",
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-        )),
-    ];
-
-    let p = Paragraph::new(help_lines).block(block);
-    f.render_widget(p, area);
+    let inner = block.inner(area);
+    let content_height = inner.height.saturating_sub(1);
+    app.help_scroll = app
+        .help_scroll
+        .min(lines.len().saturating_sub(usize::from(content_height)));
+    let visible: Vec<Line> = lines
+        .iter()
+        .skip(app.help_scroll)
+        .take(usize::from(content_height))
+        .map(|line| Line::from(*line))
+        .collect();
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    f.render_widget(
+        Paragraph::new(visible),
+        Rect::new(inner.x, inner.y, inner.width, content_height),
+    );
+    f.render_widget(
+        Paragraph::new("j/k b/f: scroll | Esc/?/q: close").style(Style::default().fg(Color::Cyan)),
+        Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
+    );
 }
 
 fn draw_transfer_popup(f: &mut Frame, dialog: &crate::tui::app::TransferDialog) {

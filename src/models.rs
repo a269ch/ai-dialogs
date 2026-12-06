@@ -21,6 +21,70 @@ pub struct DialogueStep {
     pub tool_calls: Vec<ToolCall>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolExportMode {
+    Full,
+    Compact,
+}
+
+impl DialogueStep {
+    pub fn display_timestamp(&self) -> String {
+        if let Some(timestamp) = self.timestamp.as_deref().filter(|s| !s.is_empty()) {
+            return chrono::DateTime::parse_from_rfc3339(timestamp)
+                .map(|date| date.format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_else(|_| timestamp.to_string());
+        }
+        if self.time.is_empty() {
+            String::new()
+        } else {
+            format!("date unknown {}", self.time)
+        }
+    }
+}
+
+pub fn canonical_steps(dialogue: &crate::canonical::CanonicalDialogue) -> Vec<DialogueStep> {
+    dialogue
+        .messages
+        .iter()
+        .filter_map(|message| {
+            let content = crate::cleaner::clean_provider_content(&message.content);
+            if matches!(message.role, crate::canonical::CanonicalRole::System) {
+                return None;
+            }
+            if matches!(message.role, crate::canonical::CanonicalRole::User)
+                && (content.starts_with("<environment_context>")
+                    || content.starts_with("<memories>")
+                    || content.starts_with("<system-reminder>")
+                    || content.starts_with("<system_notification>"))
+            {
+                return None;
+            }
+            let tool_calls = message
+                .tool_calls
+                .iter()
+                .map(|call| ToolCall {
+                    name: call.name.clone(),
+                    args: crate::cleaner::clean_provider_content(&call.args),
+                    result: call
+                        .result
+                        .as_deref()
+                        .map(crate::cleaner::clean_provider_content),
+                })
+                .collect::<Vec<_>>();
+            if content.trim().is_empty() && tool_calls.is_empty() {
+                return None;
+            }
+            Some(DialogueStep {
+                role: message.role.as_str().to_string(),
+                time: String::new(),
+                timestamp: message.timestamp.clone(),
+                content,
+                tool_calls,
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DialogueItem {
     pub id: String,
@@ -134,4 +198,35 @@ pub struct TrashItemJson<'a> {
 pub struct DialogueStoreJson<'a> {
     pub active: Vec<ActiveItemJson<'a>>,
     pub trash: Vec<TrashItemJson<'a>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical::{CanonicalDialogue, CanonicalMessage, CanonicalRole, CanonicalToolCall};
+
+    #[test]
+    fn canonical_steps_omit_empty_messages_but_keep_tool_only_messages() {
+        let mut dialogue =
+            CanonicalDialogue::new("id", "topic", crate::canonical::AgentKind::Claude);
+        dialogue.messages = vec![
+            CanonicalMessage::new(
+                CanonicalRole::User,
+                "<system-reminder>noise</system-reminder>",
+            ),
+            CanonicalMessage::new(CanonicalRole::Assistant, " \n "),
+        ];
+        let mut tool_only = CanonicalMessage::new(CanonicalRole::Assistant, "");
+        tool_only.tool_calls.push(CanonicalToolCall {
+            name: "read_file".into(),
+            args: "{\"path\":\"main.rs\"}".into(),
+            result: None,
+        });
+        dialogue.messages.push(tool_only);
+
+        let steps = canonical_steps(&dialogue);
+
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].tool_calls[0].name, "read_file");
+    }
 }

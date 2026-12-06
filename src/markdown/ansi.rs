@@ -1,8 +1,7 @@
-use regex::Regex;
 use unicode_width::UnicodeWidthStr;
 
 use crate::markdown::ast::{AlertType, MarkdownBlock, parse_markdown_blocks};
-use crate::markdown::syntax::{RE_INLINE, compute_table_widths, keywords_for_lang};
+use crate::markdown::syntax::{CodeTokenKind, RE_INLINE, compute_table_widths, tokenize_code_line};
 
 pub fn render_ansi(text: &str, max_width: usize) -> String {
     let mut out = String::new();
@@ -190,24 +189,19 @@ fn render_table_ansi(rows: &[Vec<String>]) -> String {
 }
 
 fn highlight_code_line(line: &str, lang: &str) -> String {
-    let keywords = keywords_for_lang(lang);
-    if keywords.is_empty() {
-        return format!("\x1b[38;5;253m{}\x1b[0m", line);
-    }
-
-    let mut result = line.to_string();
-    for &kw in keywords {
-        let pattern = format!(r"\b{}\b", kw);
-        if let Ok(re) = Regex::new(&pattern) {
-            result = re
-                .replace_all(&result, |_: &regex::Captures| {
-                    format!("\x1b[1;38;5;75m{}\x1b[0m", kw)
-                })
-                .to_string();
-        }
-    }
-
-    result
+    tokenize_code_line(line, lang)
+        .into_iter()
+        .map(|(kind, text)| {
+            let color = match kind {
+                CodeTokenKind::Text => "\x1b[38;5;253m",
+                CodeTokenKind::Keyword => "\x1b[1;38;5;75m",
+                CodeTokenKind::String => "\x1b[38;5;114m",
+                CodeTokenKind::Number => "\x1b[38;5;176m",
+                CodeTokenKind::Comment => "\x1b[3;38;5;244m",
+            };
+            format!("{}{}\x1b[0m", color, text)
+        })
+        .collect()
 }
 
 #[cfg(test)]

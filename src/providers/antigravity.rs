@@ -6,7 +6,7 @@ use crate::models::DialogueItem;
 use crate::providers::DialogueProvider;
 use crate::storage::DialogueStore;
 use serde_json::json;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -44,6 +44,34 @@ impl DialogueProvider for AntigravityProvider {
 
     fn base_dir(&self) -> Option<PathBuf> {
         Some(self.base_dir.clone())
+    }
+
+    fn count_dialogues(&self) -> usize {
+        let mut ids = std::collections::HashSet::new();
+        let brain = self.base_dir.join("brain");
+        if let Ok(entries) = fs::read_dir(brain) {
+            ids.extend(
+                entries
+                    .flatten()
+                    .filter(|entry| entry.path().is_dir())
+                    .filter_map(|entry| entry.file_name().to_str().map(str::to_string)),
+            );
+        }
+        let conversations = self.base_dir.join("conversations");
+        if let Ok(entries) = fs::read_dir(conversations) {
+            ids.extend(entries.flatten().filter_map(|entry| {
+                if entry.path().extension().and_then(|ext| ext.to_str()) == Some("db") {
+                    entry
+                        .path()
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            }));
+        }
+        ids.len()
     }
 
     fn list_dialogues(&self) -> Result<Vec<DialogueItem>> {
@@ -112,7 +140,7 @@ impl DialogueProvider for AntigravityProvider {
         fs::create_dir_all(&brain_log_dir)?;
 
         let transcript_path = brain_log_dir.join("transcript.jsonl");
-        let mut file = File::create_new(&transcript_path)?;
+        let mut bytes = Vec::new();
 
         for (idx, msg) in dialogue.messages.iter().enumerate() {
             let (source, step_type) = match msg.role {
@@ -145,9 +173,9 @@ impl DialogueProvider for AntigravityProvider {
                 "created_at": msg.timestamp.clone().unwrap_or_default(),
             });
 
-            writeln!(file, "{}", serde_json::to_string(&line_obj)?)?;
+            writeln!(&mut bytes, "{}", serde_json::to_string(&line_obj)?)?;
         }
-
+        crate::atomic::write_new_file_atomic(&transcript_path, &bytes)?;
         Ok(new_id)
     }
 }

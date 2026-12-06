@@ -11,15 +11,19 @@ pub enum AgentKind {
     Codex,
     Grok,
     Universal,
+    Copilot,
+    Opencode,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 5] = [
+    pub const ALL: [AgentKind; 7] = [
         AgentKind::Antigravity,
         AgentKind::Claude,
         AgentKind::Codex,
         AgentKind::Grok,
         AgentKind::Universal,
+        AgentKind::Copilot,
+        AgentKind::Opencode,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -29,6 +33,8 @@ impl AgentKind {
             Self::Codex => "codex",
             Self::Grok => "grok",
             Self::Universal => "universal",
+            Self::Copilot => "copilot",
+            Self::Opencode => "opencode",
         }
     }
 
@@ -39,6 +45,8 @@ impl AgentKind {
             Self::Codex => "OpenAI Codex",
             Self::Grok => "xAI Grok",
             Self::Universal => "Universal JSON",
+            Self::Copilot => "GitHub Copilot",
+            Self::Opencode => "OpenCode",
         }
     }
 
@@ -49,6 +57,8 @@ impl AgentKind {
             "codex" | "openai" | "chatgpt" => Some(Self::Codex),
             "grok" | "xai" => Some(Self::Grok),
             "universal" | "json" => Some(Self::Universal),
+            "copilot" | "github-copilot" => Some(Self::Copilot),
+            "opencode" | "open-code" => Some(Self::Opencode),
             _ => None,
         }
     }
@@ -63,6 +73,8 @@ impl AgentKind {
             Self::Universal => dirs::data_dir()
                 .or(Some(home.join(".local").join("share")))
                 .map(|p| p.join("ai-dialogs")),
+            Self::Copilot => Some(home.join(".copilot")),
+            Self::Opencode => Some(home.join(".local").join("share").join("opencode")),
         }
     }
 
@@ -73,6 +85,8 @@ impl AgentKind {
             Self::Codex => "CODEX",
             Self::Grok => "GROK",
             Self::Universal => "UNIV",
+            Self::Copilot => "COPILOT",
+            Self::Opencode => "OPENCODE",
         }
     }
 }
@@ -146,6 +160,27 @@ impl CanonicalMessage {
             model: None,
         }
     }
+}
+
+pub(crate) fn attach_tool_results(
+    messages: &mut Vec<CanonicalMessage>,
+    mut locations: std::collections::HashMap<String, (usize, usize)>,
+    outputs: Vec<(Option<String>, usize)>,
+) {
+    let mut attached = vec![false; messages.len()];
+    for (call_id, output_index) in outputs {
+        if let Some((message, call)) = call_id.and_then(|id| locations.remove(&id)) {
+            let output = std::mem::take(&mut messages[output_index].content);
+            messages[message].tool_calls[call].result = Some(output);
+            attached[output_index] = true;
+        }
+    }
+    let mut index = 0;
+    messages.retain(|_| {
+        let keep = !attached[index];
+        index += 1;
+        keep
+    });
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
