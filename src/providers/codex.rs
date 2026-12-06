@@ -1,12 +1,15 @@
-use crate::canonical::{AgentKind, CanonicalDialogue, CanonicalMessage, CanonicalRole};
+use crate::canonical::{
+    AgentKind, CanonicalDialogue, CanonicalMessage, CanonicalRole, CanonicalToolCall,
+};
 use crate::error::{AppError, Result};
 use crate::models::DialogueItem;
 use crate::providers::DialogueProvider;
 use chrono::Utc;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 pub struct CodexProvider {
@@ -52,6 +55,16 @@ impl CodexProvider {
     }
 }
 
+struct CodexSummary {
+    id: String,
+    title: String,
+    created_at: Option<String>,
+    user_count: usize,
+    assistant_count: usize,
+    total_steps: usize,
+    user_messages: Vec<String>,
+}
+
 impl DialogueProvider for CodexProvider {
     fn kind(&self) -> AgentKind {
         AgentKind::Codex
@@ -65,109 +78,38 @@ impl DialogueProvider for CodexProvider {
         Some(self.base_dir.clone())
     }
 
+    fn count_dialogues(&self) -> usize {
+        self.collect_jsonl_files().len()
+    }
+
     fn list_dialogues(&self) -> Result<Vec<DialogueItem>> {
         let mut items = Vec::new();
         for path in self.collect_jsonl_files() {
-            let stem = match path.file_stem().and_then(|s| s.to_str()) {
-                Some(s) => s.to_string(),
-                None => continue,
+            let Ok(metadata) = fs::metadata(&path) else {
+                continue;
             };
-
-            let mut id = stem
-                .get(stem.len().saturating_sub(36)..)
-                .filter(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
-                .unwrap_or_else(|| stem.strip_prefix("rollout-").unwrap_or(&stem))
-                .to_string();
-
-            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let size = metadata.len();
             if size == 0 {
                 continue;
             }
-
-            let file = match File::open(&path) {
-                Ok(f) => f,
-                Err(_) => continue,
+            let Some(summary) = load_codex_summary(&path) else {
+                continue;
             };
-
-            let reader = BufReader::new(file);
-            let mut user_count = 0;
-            let mut model_count = 0;
-            let mut first_user_msg = String::new();
-            let mut created_at = None;
-            let mut user_messages = Vec::new();
-            let mut stored_title = None;
-
-            for line in reader.lines().map_while(std::result::Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    if created_at.is_none()
-                        && let Some(ts) = val.get("timestamp").and_then(|t| t.as_str())
-                    {
-                        created_at = Some(ts.to_string());
-                    }
-
-                    let payload = val.get("payload").unwrap_or(&val);
-                    if val["type"] == "session_meta" {
-                        if let Some(session_id) = payload["id"].as_str() {
-                            id = session_id.to_string();
-                        }
-                        if let Some(timestamp) = payload["timestamp"].as_str() {
-                            created_at = Some(timestamp.to_string());
-                        }
-                        stored_title = payload["title"].as_str().map(str::to_string);
-                    }
-                    let role = payload
-                        .get("role")
-                        .and_then(|r| r.as_str())
-                        .unwrap_or_default();
-
-                    if role == "user" {
-                        user_count += 1;
-                        if let Some(text) = extract_codex_text(payload) {
-                            user_messages.push(text);
-                        }
-                        if first_user_msg.is_empty()
-                            && let Some(text) = extract_codex_text(payload)
-                        {
-                            let cleaned = text.lines().next().unwrap_or("").trim().to_string();
-                            if !cleaned.starts_with("<environment_context>") && !cleaned.is_empty()
-                            {
-                                first_user_msg = cleaned;
-                            }
-                        }
-                    } else if role == "assistant" {
-                        model_count += 1;
-                    }
-                }
-            }
-
-            let topic = if let Some(title) = stored_title {
-                title
-            } else if !first_user_msg.is_empty() {
-                first_user_msg.chars().take(90).collect()
-            } else if model_count > 0 {
-                "[Codex session without user messages]".to_string()
-            } else {
-                "[Empty session]".to_string()
-            };
-
-            let item = DialogueItem::new_external(
-                id,
+            let mut item = DialogueItem::new_external(
+                summary.id,
                 AgentKind::Codex,
-                topic,
-                created_at,
-                user_count,
-                model_count,
+                summary.title,
+                summary.created_at,
+                summary.user_count,
+                summary.assistant_count,
                 size,
                 Some(path),
             )
-            .with_user_messages(user_messages);
+            .with_user_messages(summary.user_messages);
+            item.total_steps = summary.total_steps;
+            item.is_empty = summary.total_steps == 0;
             items.push(item);
         }
-
         items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         Ok(items)
     }
@@ -175,95 +117,23 @@ impl DialogueProvider for CodexProvider {
     fn load_canonical(&self, id: &str) -> Result<CanonicalDialogue> {
         let items = self.list_dialogues()?;
         let item = crate::providers::resolve_dialogue(&items, id, Some(AgentKind::Codex))?
-            .ok_or_else(|| AppError::General(format!("Codex dialogue not found: {}", id)))?;
-        let target_file = item
+            .ok_or_else(|| AppError::NotFound(id.to_string()))?;
+        let path = item
             .transcript_path
             .as_ref()
             .ok_or_else(|| AppError::NotFound(id.to_string()))?;
-        let file = File::open(target_file)?;
-        let reader = BufReader::new(file);
-
-        let mut dialogue = CanonicalDialogue::new(&item.id, "Codex Dialogue", AgentKind::Codex);
-        dialogue.created_at = None;
-        dialogue.updated_at = None;
-        let mut stored_updated_at = None;
-        let mut first_user_found = false;
-        let mut ordinal = 0;
-
-        for line in reader.lines().map_while(std::result::Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                let payload = val.get("payload").unwrap_or(&val);
-                if let Some(timestamp) = val["timestamp"].as_str() {
-                    dialogue
-                        .created_at
-                        .get_or_insert_with(|| timestamp.to_string());
-                    dialogue.updated_at = Some(timestamp.to_string());
-                }
-                if val["type"] == "session_meta" {
-                    if let Some(timestamp) = payload["timestamp"].as_str() {
-                        dialogue.created_at = Some(timestamp.to_string());
-                    }
-                    if let Some(title) = payload["title"].as_str() {
-                        dialogue.title = title.to_string();
-                        first_user_found = true;
-                    }
-                    stored_updated_at = payload["updated_at"].as_str().map(str::to_string);
-                    dialogue.metadata.project_path = payload["cwd"].as_str().map(str::to_string);
-                    continue;
-                }
-                let role_str = payload
-                    .get("role")
-                    .and_then(|r| r.as_str())
-                    .unwrap_or_default();
-
-                let role = match role_str {
-                    "user" => CanonicalRole::User,
-                    "assistant" => CanonicalRole::Assistant,
-                    "system" | "developer" => CanonicalRole::System,
-                    _ => continue,
-                };
-
-                let text = extract_codex_text(payload).unwrap_or_default();
-                if text.is_empty() {
-                    continue;
-                }
-
-                if role == CanonicalRole::User && !first_user_found {
-                    let first_line = text.lines().next().unwrap_or("").trim();
-                    if !first_line.starts_with("<environment_context>") && !first_line.is_empty() {
-                        dialogue.title = first_line.chars().take(90).collect();
-                        first_user_found = true;
-                    }
-                }
-
-                ordinal += 1;
-                let timestamp = val
-                    .get("timestamp")
-                    .and_then(|t| t.as_str())
-                    .map(|s| s.to_string());
-
-                dialogue.messages.push(CanonicalMessage {
-                    id: format!("{}-{}", item.id, ordinal),
-                    role,
-                    content: text,
-                    timestamp,
-                    tool_calls: Vec::new(),
-                    model: None,
-                });
-            }
-        }
-
-        dialogue.updated_at = stored_updated_at
-            .or(dialogue.updated_at)
-            .or_else(|| dialogue.created_at.clone());
-        Ok(dialogue)
+        load_codex_file(path)
     }
 
     fn save_canonical(&self, dialogue: &CanonicalDialogue) -> Result<String> {
+        if dialogue.messages.iter().any(|message| {
+            message.role != CanonicalRole::Assistant && !message.tool_calls.is_empty()
+        }) {
+            return Err(AppError::General(
+                "Codex tool calls must belong to assistant messages; cannot preserve this role"
+                    .into(),
+            ));
+        }
         let now = Utc::now();
         let new_id = crate::canonical::uuid_v4_simple();
         let year = now.format("%Y").to_string();
@@ -279,7 +149,7 @@ impl DialogueProvider for CodexProvider {
             new_id
         );
         let session_file = date_dir.join(filename);
-        let mut file = File::create_new(&session_file)?;
+        let mut bytes = Vec::new();
         let timestamp = dialogue
             .created_at
             .clone()
@@ -304,14 +174,25 @@ impl DialogueProvider for CodexProvider {
                 "updated_at": dialogue.updated_at,
             }
         });
-        writeln!(file, "{header}")?;
+        writeln!(&mut bytes, "{header}")?;
 
         for (idx, msg) in dialogue.messages.iter().enumerate() {
+            let timestamp = msg.timestamp.clone().unwrap_or_else(|| now.to_rfc3339());
+            if msg.role == CanonicalRole::ToolCall {
+                let record = json!({
+                    "timestamp":timestamp, "type":"response_item",
+                    "payload":{"type":"function_call_output",
+                        "call_id":format!("orphan_{}", crate::canonical::uuid_v4_simple()),
+                        "output":msg.content}
+                });
+                writeln!(&mut bytes, "{record}")?;
+                continue;
+            }
             let role = match msg.role {
                 CanonicalRole::User => "user",
                 CanonicalRole::Assistant => "assistant",
                 CanonicalRole::System => "developer",
-                CanonicalRole::ToolCall => "developer",
+                CanonicalRole::ToolCall => unreachable!("handled as function_call_output"),
             };
 
             let content_type = if role == "assistant" {
@@ -319,8 +200,6 @@ impl DialogueProvider for CodexProvider {
             } else {
                 "input_text"
             };
-
-            let timestamp = msg.timestamp.clone().unwrap_or_else(|| now.to_rfc3339());
 
             let line_obj = json!({
                 "timestamp": timestamp,
@@ -339,11 +218,253 @@ impl DialogueProvider for CodexProvider {
                 }
             });
 
-            writeln!(file, "{}", serde_json::to_string(&line_obj)?)?;
+            writeln!(&mut bytes, "{}", serde_json::to_string(&line_obj)?)?;
+            for call in &msg.tool_calls {
+                let call_id = format!("call_{}", crate::canonical::uuid_v4_simple());
+                let record = json!({
+                    "timestamp": timestamp, "type": "response_item",
+                    "payload": {"type":"function_call", "call_id":call_id,
+                        "name":call.name, "arguments":call.args}
+                });
+                writeln!(&mut bytes, "{record}")?;
+                if let Some(output) = &call.result {
+                    let record = json!({
+                        "timestamp": timestamp, "type": "response_item",
+                        "payload": {"type":"function_call_output", "call_id":call_id, "output":output}
+                    });
+                    writeln!(&mut bytes, "{record}")?;
+                }
+            }
         }
-
+        crate::atomic::write_new_file_atomic(&session_file, &bytes)?;
         Ok(new_id)
     }
+}
+
+fn load_codex_summary(path: &Path) -> Option<CodexSummary> {
+    let stem = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let mut id = stem
+        .get(stem.len().saturating_sub(36)..)
+        .filter(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+        .unwrap_or_else(|| stem.strip_prefix("rollout-").unwrap_or(stem))
+        .to_string();
+    let mut title = "Codex Dialogue".to_string();
+    let mut created_at = None;
+    let mut user_count = 0usize;
+    let mut assistant_count = 0usize;
+    let mut total_steps = 0usize;
+    let mut user_messages = Vec::new();
+    let file = File::open(path).ok()?;
+    for line in BufReader::new(file).lines().take(5000) {
+        let Ok(line) = line else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let payload = record.get("payload").unwrap_or(&record);
+        if record["type"] == "session_meta" {
+            if let Some(meta_id) = payload["id"].as_str() {
+                id = meta_id.to_string();
+            }
+            if let Some(timestamp) = payload["timestamp"].as_str() {
+                created_at = Some(timestamp.to_string());
+            }
+            if let Some(meta_title) = payload["title"].as_str()
+                && !meta_title.trim().is_empty()
+            {
+                title = meta_title.chars().take(90).collect();
+            }
+            continue;
+        }
+        if created_at.is_none()
+            && let Some(timestamp) = record["timestamp"].as_str()
+        {
+            created_at = Some(timestamp.to_string());
+        }
+        if matches!(
+            payload["type"].as_str(),
+            Some("function_call" | "function_call_output")
+        ) {
+            total_steps += 1;
+        }
+        match payload["role"].as_str() {
+            Some("user") => {
+                user_count += 1;
+                total_steps += 1;
+                if let Some(content) = extract_codex_text(payload) {
+                    if title == "Codex Dialogue" {
+                        let first_line = content.lines().next().unwrap_or_default().trim();
+                        if !first_line.is_empty()
+                            && !first_line.starts_with("<environment_context>")
+                        {
+                            title = first_line.chars().take(90).collect();
+                        }
+                    }
+                    if user_messages.len() < 20 {
+                        user_messages.push(content);
+                    }
+                }
+            }
+            Some("assistant") => {
+                assistant_count += 1;
+                total_steps += 1;
+            }
+            Some("system" | "developer") => total_steps += 1,
+            _ => {}
+        }
+    }
+    Some(CodexSummary {
+        id,
+        title,
+        created_at,
+        user_count,
+        assistant_count,
+        total_steps,
+        user_messages,
+    })
+}
+
+fn load_codex_file(path: &Path) -> Result<CanonicalDialogue> {
+    let stem = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let id = stem
+        .get(stem.len().saturating_sub(36)..)
+        .filter(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+        .unwrap_or_else(|| stem.strip_prefix("rollout-").unwrap_or(stem));
+    let mut dialogue = CanonicalDialogue::new(id, "Codex Dialogue", AgentKind::Codex);
+    dialogue.created_at = None;
+    dialogue.updated_at = None;
+    let mut stored_updated_at = None;
+    let mut has_title = false;
+    let mut calls: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut outputs = Vec::new();
+    let mut current_assistant = None;
+    for line in BufReader::new(File::open(path)?).lines() {
+        let line = line?;
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let payload = record.get("payload").unwrap_or(&record);
+        let timestamp = record["timestamp"].as_str().map(str::to_string);
+        if let Some(timestamp) = &timestamp {
+            dialogue.created_at.get_or_insert_with(|| timestamp.clone());
+            dialogue.updated_at = Some(timestamp.clone());
+        }
+        if record["type"] == "session_meta" {
+            if let Some(id) = payload["id"].as_str() {
+                dialogue.id = id.to_string();
+            }
+            if let Some(timestamp) = payload["timestamp"].as_str() {
+                dialogue.created_at = Some(timestamp.to_string());
+            }
+            if let Some(title) = payload["title"].as_str() {
+                dialogue.title = title.to_string();
+                has_title = true;
+            }
+            dialogue.metadata.project_path = payload["cwd"].as_str().map(str::to_string);
+            stored_updated_at = payload["updated_at"].as_str().map(str::to_string);
+            continue;
+        }
+        if payload["type"] == "function_call" {
+            if current_assistant.is_none() {
+                current_assistant = Some(dialogue.messages.len());
+                dialogue.messages.push(CanonicalMessage {
+                    id: format!("{}-{}", dialogue.id, dialogue.messages.len() + 1),
+                    role: CanonicalRole::Assistant,
+                    content: String::new(),
+                    timestamp: timestamp.clone(),
+                    tool_calls: Vec::new(),
+                    model: None,
+                });
+            }
+            let message_index = current_assistant.expect("assistant inserted above");
+            let message = &mut dialogue.messages[message_index];
+            if let Some(call_id) = payload["call_id"].as_str() {
+                calls.insert(
+                    call_id.to_string(),
+                    (message_index, message.tool_calls.len()),
+                );
+            }
+            message.tool_calls.push(CanonicalToolCall {
+                name: payload["name"].as_str().unwrap_or("tool").to_string(),
+                args: payload["arguments"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                result: None,
+            });
+            continue;
+        }
+        if payload["type"] == "function_call_output" {
+            let output = payload["output"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| payload["output"].to_string());
+            outputs.push((
+                payload["call_id"].as_str().map(str::to_string),
+                dialogue.messages.len(),
+            ));
+            dialogue.messages.push(CanonicalMessage {
+                id: format!("{}-result-{}", dialogue.id, dialogue.messages.len()),
+                role: CanonicalRole::ToolCall,
+                content: output,
+                timestamp,
+                tool_calls: Vec::new(),
+                model: None,
+            });
+            continue;
+        }
+        let role = match payload["role"].as_str() {
+            Some("user") => CanonicalRole::User,
+            Some("assistant") => CanonicalRole::Assistant,
+            Some("system" | "developer") => CanonicalRole::System,
+            _ => continue,
+        };
+        if role == CanonicalRole::System {
+            continue;
+        }
+        let Some(content) = extract_codex_text(payload) else {
+            continue;
+        };
+        let cleaned = crate::cleaner::clean_provider_content(&content);
+        if cleaned.is_empty()
+            || cleaned.starts_with("<environment_context>")
+            || cleaned.starts_with("Approved command prefix saved:")
+            || cleaned.starts_with("This is an incremental tools update.")
+        {
+            continue;
+        }
+        if !has_title && role == CanonicalRole::User {
+            let first_line = cleaned.lines().next().unwrap_or_default().trim();
+            if !first_line.is_empty() && !first_line.starts_with("<environment_context>") {
+                dialogue.title = first_line.chars().take(90).collect();
+                has_title = true;
+            }
+        }
+        current_assistant = (role == CanonicalRole::Assistant).then_some(dialogue.messages.len());
+        dialogue.messages.push(CanonicalMessage {
+            id: payload["id"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{}-{}", dialogue.id, dialogue.messages.len() + 1)),
+            role,
+            content: cleaned,
+            timestamp,
+            tool_calls: Vec::new(),
+            model: None,
+        });
+    }
+    crate::canonical::attach_tool_results(&mut dialogue.messages, calls, outputs);
+    dialogue.updated_at = stored_updated_at
+        .or(dialogue.updated_at)
+        .or_else(|| dialogue.created_at.clone());
+    Ok(dialogue)
 }
 
 fn extract_codex_text(payload: &Value) -> Option<String> {

@@ -1,6 +1,8 @@
+mod atomic;
 pub mod canonical;
 pub mod cleaner;
 pub mod cli;
+pub mod date_range;
 pub mod error;
 pub mod launcher;
 pub mod markdown;

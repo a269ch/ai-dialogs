@@ -4,7 +4,7 @@ use crate::models::DialogueItem;
 use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,58 +201,14 @@ pub fn extract_cwd(item: &DialogueItem) -> Option<PathBuf> {
     None
 }
 
-fn heal_codex_lineage_if_needed(path: &Path) {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return;
-    };
-    let Some(first_newline) = content.find('\n') else {
-        return;
-    };
-    let first_line = &content[..first_newline];
-    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(first_line) else {
-        return;
-    };
-
-    let Some(payload) = val.get_mut("payload") else {
-        return;
-    };
-
-    let Some(parent_id) = payload.get("forked_from_id").and_then(|v| v.as_str()) else {
-        return;
-    };
-    let parent_uuid = parent_id.to_string();
-
-    let parent_exists = if let Some(sessions_dir) = path
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-    {
-        walkdir::WalkDir::new(sessions_dir)
-            .into_iter()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().contains(&parent_uuid))
-    } else {
-        false
-    };
-
-    if !parent_exists {
-        if let Some(obj) = payload.as_object_mut() {
-            obj.remove("forked_from_id");
-            obj.remove("forked_from_ordinal_exclusive");
-            obj.remove("history_mode");
-            obj.remove("history_base");
-        }
-        val["ordinal"] = serde_json::json!(0);
-        if let Ok(new_first_line) = serde_json::to_string(&val) {
-            let rest = &content[first_newline..];
-            let new_content = format!("{}{}", new_first_line, rest);
-            let _ = std::fs::write(path, new_content);
-        }
-    }
+pub fn prepare_launch(item: &DialogueItem) -> Result<LaunchConfig> {
+    prepare_launch_with(item, find_binary)
 }
 
-pub fn prepare_launch(item: &DialogueItem) -> Result<LaunchConfig> {
+fn prepare_launch_with(
+    item: &DialogueItem,
+    find_binary: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<LaunchConfig> {
     let cwd = extract_cwd(item);
 
     match item.agent {
@@ -285,9 +241,6 @@ pub fn prepare_launch(item: &DialogueItem) -> Result<LaunchConfig> {
             })
         }
         AgentKind::Codex => {
-            if let Some(ref p) = item.transcript_path {
-                heal_codex_lineage_if_needed(p);
-            }
             let bin = find_binary("codex").ok_or_else(|| {
                 AppError::General(
                     "OpenAI Codex CLI ('codex') not found in PATH or standard directories"
@@ -343,6 +296,32 @@ pub fn prepare_launch(item: &DialogueItem) -> Result<LaunchConfig> {
                 cwd,
             })
         }
+        AgentKind::Copilot => {
+            let bin = find_binary("copilot").ok_or_else(|| {
+                AppError::General(
+                    "GitHub Copilot CLI ('copilot') not found in PATH or standard directories"
+                        .to_string(),
+                )
+            })?;
+            Ok(LaunchConfig {
+                program: bin,
+                args: vec!["--resume".to_string(), item.id.clone()],
+                cwd,
+            })
+        }
+        AgentKind::Opencode => {
+            let bin = find_binary("opencode").ok_or_else(|| {
+                AppError::General(
+                    "OpenCode CLI ('opencode') not found in PATH or standard directories"
+                        .to_string(),
+                )
+            })?;
+            Ok(LaunchConfig {
+                program: bin,
+                args: vec!["--session".to_string(), item.id.clone()],
+                cwd,
+            })
+        }
     }
 }
 
@@ -367,6 +346,10 @@ pub fn run_interactive(item: &DialogueItem) -> Result<ExitStatus> {
 mod tests {
     use super::*;
 
+    fn config(item: &DialogueItem) -> LaunchConfig {
+        prepare_launch_with(item, |name| Some(PathBuf::from("/test/bin").join(name))).unwrap()
+    }
+
     #[test]
     fn test_find_system_binary() {
         let sh = find_binary("sh");
@@ -385,7 +368,8 @@ mod tests {
             100,
             None,
         );
-        if let Ok(cfg) = prepare_launch(&item) {
+        {
+            let cfg = config(&item);
             assert_eq!(cfg.args, vec!["--resume", "test-id"]);
         }
 
@@ -399,7 +383,8 @@ mod tests {
             100,
             None,
         );
-        if let Ok(cfg) = prepare_launch(&codex_item) {
+        {
+            let cfg = config(&codex_item);
             assert_eq!(cfg.args, vec!["resume", "codex-id"]);
         }
 
@@ -413,7 +398,8 @@ mod tests {
             100,
             None,
         );
-        if let Ok(cfg) = prepare_launch(&agy_item) {
+        {
+            let cfg = config(&agy_item);
             assert_eq!(cfg.args, vec!["--conversation", "agy-id"]);
         }
 
@@ -427,26 +413,31 @@ mod tests {
             100,
             None,
         );
-        if let Ok(cfg) = prepare_launch(&grok_item) {
+        {
+            let cfg = config(&grok_item);
             assert_eq!(cfg.args, vec!["--continue"]);
         }
     }
 
     #[test]
     fn test_resolve_candidate_dir() {
-        let fake = PathBuf::from("/Users/alekseiche/RustroverProjects/ai-dialogs");
-        let resolved = resolve_candidate_dir(fake);
-        assert!(resolved.is_some());
-        assert_eq!(resolved.unwrap().file_name().unwrap(), "ai-dialogs");
+        let fixture = crate::test_support::TestDir::new("launcher-candidate");
+        let project = fixture.path().join("example-project");
+        std::fs::create_dir(&project).unwrap();
+        assert_eq!(resolve_candidate_dir(project.clone()), Some(project));
+        assert_eq!(
+            resolve_candidate_dir(fixture.path().join("missing-project")),
+            None
+        );
     }
 
     #[test]
     fn test_codex_launch_args_with_cwd() {
-        let dir = std::env::temp_dir().join("test_codex_launcher_dir");
-        let _ = std::fs::create_dir_all(&dir);
+        let fixture = crate::test_support::TestDir::new("launcher-cwd");
+        let dir = fixture.path().to_path_buf();
         let log = dir.join("session.jsonl");
         let content = format!("{{\"payload\":{{\"cwd\":\"{}\"}}}}\n", dir.display());
-        let _ = std::fs::write(&log, content);
+        std::fs::write(&log, content).unwrap();
 
         let codex_item = DialogueItem::new_external(
             "codex-id".to_string(),
@@ -458,39 +449,33 @@ mod tests {
             100,
             Some(log),
         );
-        if let Ok(cfg) = prepare_launch(&codex_item) {
+        {
+            let cfg = config(&codex_item);
             assert_eq!(
                 cfg.args,
                 vec!["resume", "-C", dir.to_str().unwrap(), "codex-id"]
             );
             assert_eq!(cfg.cwd, Some(dir.clone()));
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_actual_codex_session_resolution() {
-        let path = PathBuf::from(
-            "/Users/alekseiche/.codex/sessions/2026/09/12/rollout-2026-09-12T13-12-25-01a0969b-24b2-7380-9eab-fa1dcf4fb33f.jsonl",
+    fn codex_session_resolution_uses_isolated_metadata() {
+        let fixture = crate::test_support::TestDir::new("launcher-metadata");
+        let project = fixture.path().join("project with spaces");
+        std::fs::create_dir(&project).unwrap();
+        let path = fixture.path().join("rollout.jsonl");
+        std::fs::write(&path, serde_json::json!({"type":"session_meta", "payload":{"id":"test-session", "cwd":project}}).to_string()).unwrap();
+        let item = DialogueItem::new_external(
+            "test-session".into(),
+            AgentKind::Codex,
+            "Topic".into(),
+            None,
+            1,
+            1,
+            100,
+            Some(path),
         );
-        if path.is_file() {
-            let item = DialogueItem::new_external(
-                "01a0969b-24b2-7380-9eab-fa1dcf4fb33f".to_string(),
-                AgentKind::Codex,
-                "Topic".to_string(),
-                None,
-                1,
-                1,
-                100,
-                Some(path),
-            );
-            let cwd = extract_cwd(&item);
-            assert!(cwd.is_some());
-            assert_eq!(cwd.as_ref().unwrap().file_name().unwrap(), "ai-dialogs");
-            let cfg = prepare_launch(&item).unwrap();
-            assert!(cfg.args.contains(&"-C".to_string()));
-            let c_idx = cfg.args.iter().position(|a| a == "-C").unwrap();
-            assert_eq!(cfg.args[c_idx + 1], cwd.unwrap().to_str().unwrap());
-        }
+        assert_eq!(extract_cwd(&item), Some(project));
     }
 }

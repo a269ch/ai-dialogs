@@ -1,3 +1,4 @@
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use unicode_width::UnicodeWidthChar;
 
 use ratatui::style::{Color, Modifier, Style};
@@ -6,7 +7,7 @@ use ratatui::text::{Line, Span};
 use crate::canonical::AgentKind;
 use crate::cleaner::format_bytes;
 use crate::markdown::tui::render_markdown_tui;
-use crate::models::{DialogueItem, DialogueStep};
+use crate::models::{DialogueItem, DialogueStep, ToolExportMode, canonical_steps};
 use crate::providers::ProviderRegistry;
 use crate::storage::DialogueStore;
 
@@ -78,13 +79,25 @@ pub enum ConfirmAction {
     DeleteBatch(Vec<DialogueItem>),
     DeletePermanentBatch(Vec<DialogueItem>),
     CleanEmpty(Vec<DialogueItem>),
-    EmptyTrash,
+    EmptyTrash(Vec<DialogueItem>),
 }
 
 pub struct ConfirmDialog {
     pub message: String,
     pub is_destructive: bool,
     pub action: ConfirmAction,
+}
+
+enum LocalScanUpdate {
+    ActiveItems(Vec<DialogueItem>),
+    TrashItems(Vec<DialogueItem>),
+    Finished,
+}
+
+enum ExternalScanUpdate {
+    ProviderItems(Vec<DialogueItem>),
+    Error(String),
+    Finished,
 }
 
 pub struct TransferDialog {
@@ -101,6 +114,13 @@ pub struct ViewerState {
     pub search_kw: String,
     pub is_searching: bool,
     pub search_input: String,
+    pub export_input: Option<String>,
+    pub export_error: Option<String>,
+    pub export_mode_prompt: bool,
+    pub export_tool_mode: ToolExportMode,
+    pub show_tool_details: bool,
+    search_matches: Vec<(usize, std::ops::Range<usize>)>,
+    search_index: Option<usize>,
     pub user_jump_lines: Vec<usize>,
     pub assistant_jump_lines: Vec<usize>,
     pub rendered_lines: Vec<Line<'static>>,
@@ -118,6 +138,13 @@ impl ViewerState {
             search_kw: String::new(),
             is_searching: false,
             search_input: String::new(),
+            export_input: None,
+            export_error: None,
+            export_mode_prompt: false,
+            export_tool_mode: ToolExportMode::Full,
+            show_tool_details: false,
+            search_matches: Vec::new(),
+            search_index: None,
             user_jump_lines: Vec::new(),
             assistant_jump_lines: Vec::new(),
             rendered_lines: Vec::new(),
@@ -192,10 +219,11 @@ impl ViewerState {
 
         for step in &self.steps {
             let role = &step.role;
-            let time_str = if !step.time.is_empty() {
-                format!(" [{}]", step.time)
-            } else {
+            let timestamp = step.display_timestamp();
+            let time_str = if timestamp.is_empty() {
                 String::new()
+            } else {
+                format!(" [{timestamp}]")
             };
 
             if role == "user" {
@@ -213,48 +241,181 @@ impl ViewerState {
                 lines.extend(md_lines);
                 lines.push(Line::from(""));
             } else if role == "assistant" {
-                lines.push(Line::from(""));
                 self.assistant_jump_lines.push(lines.len());
-                let agent_name = self.item.agent.short_tag();
-                let banner_len = content_w.saturating_sub(time_str.len() + agent_name.len() + 10);
-                let banner = format!(
-                    "── 🤖 {}{} {}",
-                    agent_name,
-                    time_str,
-                    "─".repeat(banner_len)
-                );
-                lines.push(Line::from(Span::styled(
-                    banner,
-                    Style::default()
-                        .fg(Color::Magenta)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                let md_lines = render_markdown_tui(&step.content, content_w);
-                lines.extend(md_lines);
-                lines.push(Line::from(""));
+                if !step.content.trim().is_empty() {
+                    lines.push(Line::from(""));
+                    let agent_name = self.item.agent.short_tag();
+                    let banner_len =
+                        content_w.saturating_sub(time_str.len() + agent_name.len() + 10);
+                    let banner = format!(
+                        "── 🤖 {}{} {}",
+                        agent_name,
+                        time_str,
+                        "─".repeat(banner_len)
+                    );
+                    lines.push(Line::from(Span::styled(
+                        banner,
+                        Style::default()
+                            .fg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    let md_lines = render_markdown_tui(&step.content, content_w);
+                    lines.extend(md_lines);
+                    lines.push(Line::from(""));
+                }
             } else if role == "tool_call" || role == "system" {
-                lines.push(Line::from(format!(
-                    "── {}{}",
-                    if role == "system" { "SYSTEM" } else { "TOOL" },
-                    time_str
-                )));
-                lines.extend(render_markdown_tui(&step.content, content_w));
-                lines.push(Line::from(""));
+                if role == "tool_call" && !self.show_tool_details {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "── TOOL OUTPUT ({} bytes hidden; t expands){}",
+                            step.content.len(),
+                            time_str
+                        ),
+                        Style::default().fg(Color::LightCyan),
+                    )));
+                } else {
+                    lines.push(Line::from(format!(
+                        "── {}{}",
+                        if role == "system" { "SYSTEM" } else { "TOOL" },
+                        time_str
+                    )));
+                    let content = if role == "tool_call" {
+                        crate::cleaner::format_tool_payload_for_display(&step.content)
+                    } else {
+                        step.content.clone()
+                    };
+                    lines.extend(render_markdown_tui(&content, content_w));
+                    lines.push(Line::from(""));
+                }
             }
             for tc in &step.tool_calls {
                 lines.push(Line::from(Span::styled(
-                    format!("  [🛠️ Tool Call: {}]{}", tc.name, time_str),
+                    if self.show_tool_details {
+                        format!("  [🛠️ Tool Call: {}]{}", tc.name, time_str)
+                    } else {
+                        format!(
+                            "  [🛠️ Tool Call: {}]{} [details hidden; t expands]",
+                            tc.name, time_str
+                        )
+                    },
                     Style::default().fg(Color::Yellow),
                 )));
-                lines.extend(render_markdown_tui(&tc.args, content_w));
-                if let Some(result) = &tc.result {
-                    lines.extend(render_markdown_tui(result, content_w));
+                if self.show_tool_details {
+                    let args = crate::cleaner::format_tool_payload_for_display(&tc.args);
+                    if !args.is_empty() {
+                        lines.extend(render_markdown_tui(
+                            &format!("```json\n{}\n```", args),
+                            content_w,
+                        ));
+                    }
+                    if let Some(result) = &tc.result {
+                        lines.push(Line::from(Span::styled(
+                            "  [Tool Result]",
+                            Style::default().fg(Color::LightCyan),
+                        )));
+                        let result = crate::cleaner::format_tool_payload_for_display(result);
+                        lines.extend(render_markdown_tui(
+                            &format!("```text\n{}\n```", result),
+                            content_w,
+                        ));
+                    }
                 }
-                lines.push(Line::from(""));
+                if self.show_tool_details {
+                    lines.push(Line::from(""));
+                }
             }
         }
 
         self.rendered_lines = lines;
+        self.rebuild_search_matches();
+    }
+
+    pub fn toggle_tool_details(&mut self) {
+        self.show_tool_details = !self.show_tool_details;
+        self.rebuild_rendered_lines(self.rendered_width);
+        self.scroll_y = self.scroll_y.min(self.max_scroll_y(self.content_height));
+    }
+
+    pub fn date_label(&self) -> String {
+        let date = self
+            .item
+            .created_at
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.steps
+                    .iter()
+                    .filter_map(|step| step.timestamp.as_deref())
+                    .find(|s| !s.is_empty())
+            });
+        date.map(|date| crate::cleaner::format_date(Some(date)))
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    fn rebuild_search_matches(&mut self) {
+        if self.search_kw.is_empty() {
+            self.search_matches.clear();
+            self.search_index = None;
+            return;
+        }
+        self.search_matches = self
+            .rendered_lines
+            .iter()
+            .enumerate()
+            .flat_map(|(line, text)| {
+                case_insensitive_match_ranges(&line_to_string(text), &self.search_kw)
+                    .into_iter()
+                    .map(move |range| (line, range))
+            })
+            .collect();
+        self.search_index = self
+            .search_index
+            .filter(|&index| index < self.search_matches.len());
+    }
+
+    pub fn submit_search(&mut self) {
+        self.search_kw = self.search_input.clone();
+        self.is_searching = false;
+        self.search_index = None;
+        self.rebuild_search_matches();
+        if !self.search_matches.is_empty() {
+            let index = self
+                .search_matches
+                .iter()
+                .position(|(line, _)| *line >= self.scroll_y)
+                .unwrap_or(0);
+            self.reveal_match(index, self.content_height);
+        }
+    }
+
+    pub fn search_status(&self) -> String {
+        if self.search_kw.is_empty() {
+            String::new()
+        } else if self.search_matches.is_empty() {
+            "No matches | ".into()
+        } else {
+            format!(
+                "{}/{} | ",
+                self.search_index.map_or(0, |i| i + 1),
+                self.search_matches.len()
+            )
+        }
+    }
+
+    fn reveal_match(&mut self, index: usize, height: usize) {
+        let (line, range) = &self.search_matches[index];
+        let text = line_to_string(&self.rendered_lines[*line]);
+        let column: usize = text[..range.start]
+            .chars()
+            .map(|ch| UnicodeWidthChar::width(ch).unwrap_or(1))
+            .sum();
+        self.scroll_y = (*line).min(self.max_scroll_y(height));
+        self.scroll_x = if column < self.rendered_width {
+            0
+        } else {
+            column
+        };
+        self.search_index = Some(index);
     }
 
     pub fn max_scroll_y(&self, content_height: usize) -> usize {
@@ -264,11 +425,15 @@ impl ViewerState {
     }
 
     pub fn set_viewport(&mut self, width: usize, height: usize) {
-        if self.rendered_width != width.max(30) {
+        let resized = self.rendered_width != width.max(30);
+        if resized {
             self.rebuild_rendered_lines(width);
         }
         self.content_height = height;
         self.scroll_y = self.scroll_y.min(self.max_scroll_y(height));
+        if resized && let Some(index) = self.search_index {
+            self.reveal_match(index, height);
+        }
     }
 
     pub fn scroll_up(&mut self, n: usize) {
@@ -315,52 +480,24 @@ impl ViewerState {
     }
 
     pub fn find_next(&mut self, content_height: usize) {
-        if self.search_kw.is_empty() || self.rendered_lines.is_empty() {
+        if self.search_matches.is_empty() {
             return;
         }
-        let max_y = self.max_scroll_y(content_height);
-
-        for idx in (self.scroll_y + 1)..self.rendered_lines.len() {
-            let full_text = line_to_string(&self.rendered_lines[idx]);
-            if !case_insensitive_match_ranges(&full_text, &self.search_kw).is_empty() {
-                self.scroll_y = idx.min(max_y);
-                return;
-            }
-        }
-        for idx in 0..=self
-            .scroll_y
-            .min(self.rendered_lines.len().saturating_sub(1))
-        {
-            let full_text = line_to_string(&self.rendered_lines[idx]);
-            if !case_insensitive_match_ranges(&full_text, &self.search_kw).is_empty() {
-                self.scroll_y = idx.min(max_y);
-                return;
-            }
-        }
+        let index = self
+            .search_index
+            .map_or(0, |i| (i + 1) % self.search_matches.len());
+        self.reveal_match(index, content_height);
     }
 
     pub fn find_prev(&mut self, content_height: usize) {
-        if self.search_kw.is_empty() || self.rendered_lines.is_empty() {
+        if self.search_matches.is_empty() {
             return;
         }
-        let max_y = self.max_scroll_y(content_height);
-
-        if self.scroll_y > 0 {
-            for idx in (0..self.scroll_y).rev() {
-                let full_text = line_to_string(&self.rendered_lines[idx]);
-                if !case_insensitive_match_ranges(&full_text, &self.search_kw).is_empty() {
-                    self.scroll_y = idx.min(max_y);
-                    return;
-                }
-            }
-        }
-        for idx in (self.scroll_y..self.rendered_lines.len()).rev() {
-            let full_text = line_to_string(&self.rendered_lines[idx]);
-            if !case_insensitive_match_ranges(&full_text, &self.search_kw).is_empty() {
-                self.scroll_y = idx.min(max_y);
-                return;
-            }
-        }
+        let count = self.search_matches.len();
+        let index = self
+            .search_index
+            .map_or(count - 1, |i| (i + count - 1) % count);
+        self.reveal_match(index, content_height);
     }
 }
 
@@ -369,6 +506,9 @@ pub struct App {
     pub registry: ProviderRegistry,
     pub provider_filter: Option<AgentKind>,
     pub external_items: Vec<DialogueItem>,
+    local_scan_rx: Option<Receiver<LocalScanUpdate>>,
+    initial_scan_rx: Option<Receiver<ExternalScanUpdate>>,
+    scan_errors: Vec<String>,
     pub transfer_dialog: Option<TransferDialog>,
     pub selected_idx: usize,
     pub filter_mode: FilterMode,
@@ -379,6 +519,8 @@ pub struct App {
     pub status_msg: String,
     pub running: bool,
     pub show_help: bool,
+    pub help_scroll: usize,
+    pub list_page_size: usize,
     pub confirm: Option<ConfirmDialog>,
     pub viewer: Option<ViewerState>,
     pub resume_target: Option<DialogueItem>,
@@ -392,13 +534,16 @@ impl Default for App {
 
 impl App {
     pub fn new() -> Self {
-        let store = DialogueStore::new();
+        let store = DialogueStore::new_unloaded();
         let registry = ProviderRegistry::new();
         let mut app = Self {
             store,
             registry,
             provider_filter: None,
             external_items: Vec::new(),
+            local_scan_rx: None,
+            initial_scan_rx: None,
+            scan_errors: Vec::new(),
             transfer_dialog: None,
             selected_idx: 0,
             filter_mode: FilterMode::All,
@@ -409,15 +554,20 @@ impl App {
             status_msg: "Ready".to_string(),
             running: true,
             show_help: false,
+            help_scroll: 0,
+            list_page_size: 1,
             confirm: None,
             viewer: None,
             resume_target: None,
         };
-        app.refresh_all();
+        app.start_initial_scan();
         app
     }
 
     pub fn refresh_all(&mut self) {
+        self.local_scan_rx = None;
+        self.initial_scan_rx = None;
+        self.scan_errors.clear();
         let marked: Vec<_> = self
             .store
             .items
@@ -429,19 +579,26 @@ impl App {
             .collect();
         self.store.refresh();
         let mut ext = Vec::new();
-        for kind in [
-            AgentKind::Claude,
-            AgentKind::Codex,
-            AgentKind::Grok,
-            AgentKind::Universal,
-        ] {
-            if let Some(p) = self.registry.get(kind)
-                && p.is_available()
-                && let Ok(items) = p.list_dialogues()
-            {
-                ext.extend(items);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = [
+                AgentKind::Claude,
+                AgentKind::Codex,
+                AgentKind::Grok,
+                AgentKind::Universal,
+                AgentKind::Copilot,
+                AgentKind::Opencode,
+            ]
+            .iter()
+            .filter_map(|kind| self.registry.get(*kind).map(|provider| (*kind, provider)))
+            .filter(|(_, provider)| provider.is_available())
+            .map(|(_, provider)| scope.spawn(move || provider.list_dialogues()))
+            .collect();
+            for handle in handles {
+                if let Ok(Ok(items)) = handle.join() {
+                    ext.extend(items);
+                }
             }
-        }
+        });
         self.external_items = ext;
         for item in self
             .store
@@ -454,6 +611,198 @@ impl App {
         }
     }
 
+    fn start_initial_scan(&mut self) {
+        let (local_sender, local_receiver) = mpsc::channel();
+        self.local_scan_rx = Some(local_receiver);
+        std::thread::spawn(move || {
+            let mut store = DialogueStore::new_unloaded();
+            let completed = store.scan_active_batches(4, |items| {
+                local_sender
+                    .send(LocalScanUpdate::ActiveItems(items))
+                    .is_ok()
+            });
+            if !completed {
+                return;
+            }
+            store.refresh_trash();
+            if local_sender
+                .send(LocalScanUpdate::TrashItems(std::mem::take(
+                    &mut store.trash_items,
+                )))
+                .is_err()
+            {
+                return;
+            }
+            let _ = local_sender.send(LocalScanUpdate::Finished);
+        });
+
+        let (sender, receiver) = mpsc::channel();
+        self.initial_scan_rx = Some(receiver);
+        self.status_msg = "Loading dialogue histories...".to_string();
+
+        std::thread::spawn(move || {
+            let registry = ProviderRegistry::new();
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = [
+                    AgentKind::Claude,
+                    AgentKind::Codex,
+                    AgentKind::Grok,
+                    AgentKind::Universal,
+                    AgentKind::Copilot,
+                    AgentKind::Opencode,
+                ]
+                .iter()
+                .filter_map(|kind| registry.get(*kind).map(|provider| (*kind, provider)))
+                .filter(|(_, provider)| provider.is_available())
+                .map(|(kind, provider)| {
+                    let sender = sender.clone();
+                    (
+                        kind,
+                        scope.spawn(move || match provider.list_dialogues() {
+                            Ok(items) => {
+                                let _ = sender.send(ExternalScanUpdate::ProviderItems(items));
+                            }
+                            Err(error) => {
+                                let _ = sender.send(ExternalScanUpdate::Error(format!(
+                                    "{}: {}",
+                                    kind.short_tag(),
+                                    error
+                                )));
+                            }
+                        }),
+                    )
+                })
+                .collect();
+
+                for (kind, handle) in handles {
+                    if handle.join().is_err() {
+                        let _ = sender.send(ExternalScanUpdate::Error(format!(
+                            "{}: provider scan panicked",
+                            kind.short_tag()
+                        )));
+                    }
+                }
+            });
+            let _ = sender.send(ExternalScanUpdate::Finished);
+        });
+    }
+
+    pub fn poll_initial_scan(&mut self) {
+        let mut local_items_changed = false;
+        loop {
+            match self.local_scan_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(LocalScanUpdate::ActiveItems(mut items))) => {
+                    let marked: Vec<_> = self
+                        .store
+                        .items
+                        .iter()
+                        .chain(&self.store.trash_items)
+                        .chain(&self.external_items)
+                        .filter(|item| item.is_marked)
+                        .cloned()
+                        .collect();
+                    for item in &mut items {
+                        item.is_marked = marked.iter().any(|previous| same_item(item, previous));
+                    }
+                    self.store.items.append(&mut items);
+                    local_items_changed = true;
+                }
+                Some(Ok(LocalScanUpdate::TrashItems(mut items))) => {
+                    let marked: Vec<_> = self
+                        .store
+                        .items
+                        .iter()
+                        .chain(&self.store.trash_items)
+                        .chain(&self.external_items)
+                        .filter(|item| item.is_marked)
+                        .cloned()
+                        .collect();
+                    for item in &mut items {
+                        item.is_marked = marked.iter().any(|previous| same_item(item, previous));
+                    }
+                    self.store.trash_items = items;
+                }
+                Some(Ok(LocalScanUpdate::Finished)) => {
+                    self.local_scan_rx = None;
+                    break;
+                }
+                Some(Err(TryRecvError::Disconnected)) => {
+                    self.local_scan_rx = None;
+                    self.scan_errors
+                        .push("agy: local dialogue scan stopped unexpectedly".to_string());
+                    break;
+                }
+                Some(Err(TryRecvError::Empty)) | None => break,
+            }
+        }
+
+        if local_items_changed {
+            self.store.items.sort_by(|a, b| {
+                b.created_at
+                    .as_deref()
+                    .unwrap_or("0")
+                    .cmp(a.created_at.as_deref().unwrap_or("0"))
+            });
+            self.selected_idx = self
+                .selected_idx
+                .min(self.filtered_items().len().saturating_sub(1));
+        }
+
+        let mut external_items_changed = false;
+        loop {
+            match self.initial_scan_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(ExternalScanUpdate::ProviderItems(mut items))) => {
+                    let marked: Vec<_> = self
+                        .store
+                        .items
+                        .iter()
+                        .chain(&self.store.trash_items)
+                        .chain(&self.external_items)
+                        .filter(|item| item.is_marked)
+                        .cloned()
+                        .collect();
+                    for item in &mut items {
+                        item.is_marked = marked.iter().any(|previous| same_item(item, previous));
+                    }
+                    self.external_items.append(&mut items);
+                    external_items_changed = true;
+                }
+                Some(Ok(ExternalScanUpdate::Error(error))) => self.scan_errors.push(error),
+                Some(Ok(ExternalScanUpdate::Finished)) => {
+                    self.initial_scan_rx = None;
+                    break;
+                }
+                Some(Err(TryRecvError::Disconnected)) => {
+                    self.initial_scan_rx = None;
+                    self.scan_errors
+                        .push("External dialogue scan stopped unexpectedly".to_string());
+                    break;
+                }
+                Some(Err(TryRecvError::Empty)) | None => break,
+            }
+        }
+
+        if external_items_changed {
+            self.external_items
+                .sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            self.selected_idx = self
+                .selected_idx
+                .min(self.filtered_items().len().saturating_sub(1));
+        }
+
+        if self.local_scan_rx.is_none() && self.initial_scan_rx.is_none() {
+            if !self.scan_errors.is_empty() {
+                self.status_msg = format!(
+                    "Loaded dialogues with {} scan error(s): {}",
+                    self.scan_errors.len(),
+                    self.scan_errors[0]
+                );
+            } else if self.status_msg == "Loading dialogue histories..." {
+                self.status_msg.clear();
+            }
+        }
+    }
+
     pub fn cycle_provider(&mut self) {
         self.provider_filter = match self.provider_filter {
             None => Some(AgentKind::Antigravity),
@@ -461,7 +810,9 @@ impl App {
             Some(AgentKind::Claude) => Some(AgentKind::Codex),
             Some(AgentKind::Codex) => Some(AgentKind::Grok),
             Some(AgentKind::Grok) => Some(AgentKind::Universal),
-            Some(AgentKind::Universal) => None,
+            Some(AgentKind::Universal) => Some(AgentKind::Copilot),
+            Some(AgentKind::Copilot) => Some(AgentKind::Opencode),
+            Some(AgentKind::Opencode) => None,
         };
         self.selected_idx = 0;
         self.status_msg = format!("Agent filter: [{}]", self.provider_name());
@@ -476,6 +827,10 @@ impl App {
 
     pub fn is_trash_view(&self) -> bool {
         self.filter_mode == FilterMode::Trash
+    }
+
+    pub fn is_loading_dialogues(&self) -> bool {
+        self.local_scan_rx.is_some() || self.initial_scan_rx.is_some()
     }
 
     pub fn filtered_items(&self) -> Vec<DialogueItem> {
@@ -573,7 +928,37 @@ impl App {
     }
 
     pub fn open_viewer(&mut self, item: DialogueItem, term_width: usize) {
-        let steps = self.store.load_conversation_steps(&item);
+        let mut item = item;
+        let steps = if let Some(provider) = self.registry.get(item.agent) {
+            provider
+                .load_canonical(&item.id)
+                .map(|dialogue| canonical_steps(&dialogue))
+                .unwrap_or_else(|_| self.store.load_conversation_steps(&item))
+        } else {
+            self.store.load_conversation_steps(&item)
+        };
+        item.user_msgs_count = steps.iter().filter(|step| step.role == "user").count();
+        item.model_msgs_count = steps
+            .iter()
+            .filter(|step| matches!(step.role.as_str(), "assistant" | "tool_call"))
+            .count();
+        item.total_steps = steps.len();
+        item.is_empty = steps.is_empty();
+        item.size_bytes = steps
+            .iter()
+            .map(|step| {
+                step.content.len()
+                    + step
+                        .tool_calls
+                        .iter()
+                        .map(|call| {
+                            call.name.len()
+                                + call.args.len()
+                                + call.result.as_ref().map_or(0, |result| result.len())
+                        })
+                        .sum::<usize>()
+            })
+            .sum::<usize>() as u64;
         self.viewer = Some(ViewerState::new(item, steps, term_width));
     }
 
@@ -725,26 +1110,7 @@ impl App {
     pub fn prompt_delete_selected(&mut self) {
         let items = self.filtered_items();
         let is_trash = self.is_trash_view();
-        let marked = self.marked_items();
-
-        if !marked.is_empty() {
-            if is_trash {
-                self.confirm = Some(ConfirmDialog {
-                    message: format!(
-                        "⛔ PERMANENTLY DELETE {} marked dialogues from trash? [y/N]",
-                        marked.len()
-                    ),
-                    is_destructive: true,
-                    action: ConfirmAction::DeletePermanentBatch(marked),
-                });
-            } else {
-                self.confirm = Some(ConfirmDialog {
-                    message: format!("⚠️ Move {} marked dialogues to trash? [y/N]", marked.len()),
-                    is_destructive: false,
-                    action: ConfirmAction::DeleteBatch(marked),
-                });
-            }
-        } else if !items.is_empty() && self.selected_idx < items.len() {
+        if !items.is_empty() && self.selected_idx < items.len() {
             let target = items[self.selected_idx].clone();
             let short_id: String = target.id.chars().take(8).collect();
             if is_trash {
@@ -795,26 +1161,26 @@ impl App {
     }
 
     fn marked_items(&self) -> Vec<DialogueItem> {
-        let is_trash = self.is_trash_view();
-        self.store
-            .items(is_trash)
-            .iter()
-            .chain(self.external_items.iter().filter(|_| !is_trash))
+        self.filtered_items()
+            .into_iter()
             .filter(|it| it.is_marked)
-            .cloned()
             .collect()
     }
 
     pub fn prompt_clean_or_empty(&mut self) {
         if self.is_trash_view() {
-            let count = self.store.trash_items.len();
+            let items = self.filtered_items();
+            let count = items.len();
             if count == 0 {
                 self.status_msg = "Trash is already empty.".to_string();
             } else {
                 self.confirm = Some(ConfirmDialog {
-                    message: format!("⛔ COMPLETELY EMPTY TRASH ({} dialogues)? [y/N]", count),
+                    message: format!(
+                        "⛔ PERMANENTLY DELETE {} visible dialogues from trash? [y/N]",
+                        count
+                    ),
                     is_destructive: true,
-                    action: ConfirmAction::EmptyTrash,
+                    action: ConfirmAction::EmptyTrash(items),
                 });
             }
         } else {
@@ -871,7 +1237,16 @@ impl App {
             return;
         }
         let target = &items[self.selected_idx];
-        match self.store.export_to_markdown(target, None) {
+        let steps = self
+            .registry
+            .get(target.agent)
+            .and_then(|provider| provider.load_canonical(&target.id).ok())
+            .map(|dialogue| canonical_steps(&dialogue))
+            .unwrap_or_else(|| self.store.load_conversation_steps(target));
+        match self
+            .store
+            .export_to_markdown_steps_in_range(target, None, None, steps)
+        {
             Ok(p) => {
                 self.status_msg = format!("Exported to: {}", p.display());
             }
@@ -917,14 +1292,10 @@ impl App {
             ConfirmAction::CleanEmpty(empty) => {
                 self.delete_batch_with_status(&empty, false);
             }
-            ConfirmAction::EmptyTrash => match self.store.empty_trash() {
-                Ok(count) => {
-                    self.status_msg =
-                        format!("Trash completely emptied (deleted {} folders).", count);
-                    self.selected_idx = 0;
-                }
-                Err(e) => self.status_msg = format!("Error emptying trash: {}", e),
-            },
+            ConfirmAction::EmptyTrash(items) => {
+                self.delete_batch_with_status(&items, true);
+                self.selected_idx = 0;
+            }
         }
 
         self.refresh_all();
@@ -991,7 +1362,7 @@ pub fn case_insensitive_match_ranges(text: &str, query: &str) -> Vec<std::ops::R
     for (start, matched) in folded.match_indices(&query) {
         let range = source_ranges[start].start..source_ranges[start + matched.len() - 1].end;
         if let Some(previous) = ranges.last_mut()
-            && range.start < previous.end
+            && range.start <= previous.end
         {
             previous.end = previous.end.max(range.end);
         } else {
@@ -1054,6 +1425,9 @@ pub(super) fn test_app(base: &std::path::Path) -> App {
         registry: ProviderRegistry::empty(),
         provider_filter: None,
         external_items: Vec::new(),
+        local_scan_rx: None,
+        initial_scan_rx: None,
+        scan_errors: Vec::new(),
         transfer_dialog: None,
         selected_idx: 0,
         filter_mode: FilterMode::All,
@@ -1064,6 +1438,8 @@ pub(super) fn test_app(base: &std::path::Path) -> App {
         status_msg: String::new(),
         running: true,
         show_help: false,
+        help_scroll: 0,
+        list_page_size: 1,
         confirm: None,
         viewer: None,
         resume_target: None,
@@ -1106,15 +1482,27 @@ mod tests {
                 tool_calls: vec![],
             },
         ];
-        let viewer = ViewerState::new(item, steps, 80);
-        let text = viewer
+        let mut viewer = ViewerState::new(item, steps, 80);
+        let compact_text = viewer
             .rendered_lines
             .iter()
             .map(Line::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        for needle in ["read_file", "main.rs", "file contents", "System context"] {
-            assert!(text.contains(needle), "missing {needle}");
+        assert!(compact_text.contains("read_file"));
+        assert!(compact_text.contains("details hidden"));
+        assert!(!compact_text.contains("main.rs"));
+        assert!(!compact_text.contains("file contents"));
+
+        viewer.toggle_tool_details();
+        let expanded_text = viewer
+            .rendered_lines
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in ["main.rs", "file contents", "System context"] {
+            assert!(expanded_text.contains(needle), "missing {needle}");
         }
     }
     use crate::canonical::CanonicalDialogue;
@@ -1169,12 +1557,84 @@ mod tests {
         assert!(items.iter().any(|it| it.agent == AgentKind::Universal));
 
         app.store.items[0].is_marked = false;
+        let selected = app.filtered_items()[app.selected_idx].clone();
         app.prompt_delete_selected();
+        let ConfirmAction::DeleteSingle(item) = app.confirm.take().unwrap().action else {
+            panic!("single delete must not silently expand to marked items");
+        };
+        assert_eq!(item.agent, selected.agent);
+        assert_eq!(item.id, selected.id);
+        app.prompt_batch_delete();
         let ConfirmAction::DeleteBatch(items) = app.confirm.take().unwrap().action else {
-            panic!("expected marked external batch deletion");
+            panic!("expected explicitly requested marked batch deletion");
         };
         assert_eq!(items.len(), 2);
         assert!(items.iter().all(|it| it.agent != AgentKind::Antigravity));
+    }
+
+    #[test]
+    fn filtered_trash_cleanup_preserves_hidden_provider_backups() {
+        let fixture = TestDir::new("review-filtered-trash");
+        let mut app = test_app(fixture.path());
+        for agent in [AgentKind::Claude, AgentKind::Universal] {
+            let folder = app.store.trash_dir.join(agent.as_str());
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("precious.txt"), agent.as_str()).unwrap();
+            let mut backup = item(agent);
+            backup.is_in_trash = true;
+            backup.trash_folder = Some(folder);
+            app.store.trash_items.push(backup);
+        }
+        app.filter_mode = FilterMode::Trash;
+        app.provider_filter = Some(AgentKind::Universal);
+        app.prompt_clean_or_empty();
+        app.execute_confirm();
+        let hidden_backup = app.store.trash_dir.join("claude/precious.txt");
+        assert!(
+            hidden_backup.exists(),
+            "cleanup deleted a backup belonging to the hidden provider"
+        );
+        assert_eq!(fs::read_to_string(hidden_backup).unwrap(), "claude");
+        assert!(!app.store.trash_dir.join("universal").exists());
+    }
+
+    #[test]
+    fn batch_delete_respects_current_provider_filter() {
+        let mut app = test_app(std::path::Path::new("unused-test-path"));
+        app.external_items = vec![item(AgentKind::Claude), item(AgentKind::Universal)];
+        app.toggle_mark_all();
+        app.provider_filter = Some(AgentKind::Universal);
+        app.prompt_batch_delete();
+        let ConfirmAction::DeleteBatch(selected) = app.confirm.unwrap().action else {
+            panic!("expected batch deletion");
+        };
+        assert_eq!(
+            selected.len(),
+            1,
+            "hidden providers must not be included in a filtered operation"
+        );
+        assert_eq!(selected[0].agent, AgentKind::Universal);
+    }
+
+    #[test]
+    fn trash_cleanup_snapshots_search_results_at_confirmation_time() {
+        let mut app = test_app(std::path::Path::new("unused-test-path"));
+        let mut visible = item(AgentKind::Universal);
+        visible.topic = "target".into();
+        visible.id = "visible".into();
+        let mut hidden = item(AgentKind::Universal);
+        hidden.topic = "other".into();
+        hidden.id = "hidden".into();
+        app.store.trash_items = vec![visible, hidden];
+        app.filter_mode = FilterMode::Trash;
+        app.search_query = "target".into();
+        app.prompt_clean_or_empty();
+        app.search_query.clear();
+        let ConfirmAction::EmptyTrash(items) = app.confirm.unwrap().action else {
+            panic!("expected scoped cleanup");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "visible");
     }
 
     #[test]
@@ -1283,6 +1743,87 @@ mod tests {
     }
 
     #[test]
+    fn subagent_filter_includes_internal_and_external_sessions() {
+        let mut app = test_app(std::path::Path::new("unused-test-path"));
+        let mut internal_subagent = item(AgentKind::Antigravity);
+        internal_subagent.is_subagent = true;
+        app.store.items.push(internal_subagent);
+        app.external_items.push(DialogueItem::new_external(
+            "claude-child".into(),
+            AgentKind::Claude,
+            "[Subagent] inspect files".into(),
+            None,
+            1,
+            1,
+            0,
+            None,
+        ));
+        app.external_items.push(item(AgentKind::Claude));
+
+        assert_eq!(app.filtered_items().len(), 3);
+        app.filter_mode = FilterMode::Subagent;
+        assert_eq!(app.filtered_items().len(), 2);
+
+        app.provider_filter = Some(AgentKind::Claude);
+        assert_eq!(app.filtered_items().len(), 1);
+        assert_eq!(app.filtered_items()[0].id, "claude-child");
+
+        app.provider_filter = None;
+        app.filter_mode = FilterMode::User;
+        let users = app.filtered_items();
+        assert_eq!(users.len(), 1);
+        assert!(users.iter().all(|item| !item.is_subagent));
+    }
+
+    #[test]
+    fn external_provider_results_are_applied_incrementally() {
+        let mut app = test_app(std::path::Path::new("unused-test-path"));
+        let (sender, receiver) = mpsc::channel();
+        app.initial_scan_rx = Some(receiver);
+        sender
+            .send(ExternalScanUpdate::ProviderItems(vec![item(
+                AgentKind::Claude,
+            )]))
+            .unwrap();
+
+        app.poll_initial_scan();
+
+        assert_eq!(app.external_items.len(), 1);
+        assert!(app.is_loading_dialogues());
+        assert!(app.initial_scan_rx.is_some());
+
+        sender.send(ExternalScanUpdate::Finished).unwrap();
+        app.poll_initial_scan();
+
+        assert!(!app.is_loading_dialogues());
+        assert!(app.initial_scan_rx.is_none());
+    }
+
+    #[test]
+    fn local_sessions_are_applied_in_batches() {
+        let mut app = test_app(std::path::Path::new("unused-test-path"));
+        let (sender, receiver) = mpsc::channel();
+        app.local_scan_rx = Some(receiver);
+        sender
+            .send(LocalScanUpdate::ActiveItems(vec![item(
+                AgentKind::Antigravity,
+            )]))
+            .unwrap();
+
+        app.poll_initial_scan();
+
+        assert_eq!(app.store.items.len(), 1);
+        assert!(app.is_loading_dialogues());
+        assert!(app.local_scan_rx.is_some());
+
+        sender.send(LocalScanUpdate::Finished).unwrap();
+        app.poll_initial_scan();
+
+        assert!(!app.is_loading_dialogues());
+        assert!(app.local_scan_rx.is_none());
+    }
+
+    #[test]
     fn test_filter_mode_cycle() {
         let m = FilterMode::All;
         assert_eq!(m.next(), FilterMode::User);
@@ -1317,6 +1858,15 @@ mod tests {
         app.cycle_provider();
         assert_eq!(app.provider_name(), "UNIV");
         app.cycle_provider();
+        assert_eq!(app.provider_name(), "COPILOT");
+        app.cycle_provider();
+        assert_eq!(app.provider_name(), "OPENCODE");
+        app.cycle_provider();
         assert_eq!(app.provider_name(), "ALL");
+    }
+
+    #[test]
+    fn adjacent_search_matches_merge_into_one_range() {
+        assert_eq!(case_insensitive_match_ranges("llll", "ll"), vec![0..4]);
     }
 }

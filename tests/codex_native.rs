@@ -25,7 +25,23 @@ fn generated_rollout_passes_native_codex_inspection() {
         result: Some("example contents".into()),
     });
     dialogue.messages.push(assistant);
+    dialogue.messages.push(CanonicalMessage::new(
+        CanonicalRole::ToolCall,
+        "Result from a missing parent call",
+    ));
+    dialogue.messages.push(CanonicalMessage::new(
+        CanonicalRole::User,
+        "Continue after partial history",
+    ));
     let id = provider.save_canonical(&dialogue).unwrap();
+    let path = provider
+        .list_dialogues()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .transcript_path
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
     let output =
         Command::new(std::env::var_os("CODEX_NATIVE_TEST_BIN").unwrap_or_else(|| "codex".into()))
             .args(["migrate-rollouts", "--json", "--thread", &id])
@@ -46,4 +62,9 @@ fn generated_rollout_passes_native_codex_inspection() {
     assert_eq!(outcomes.len(), 1, "{report}");
     assert_eq!(outcomes[0]["thread_id"], id, "{report}");
     assert_eq!(outcomes[0]["status"], "eligible", "{report}");
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        original,
+        "native inspection must not rewrite the rollout"
+    );
 }

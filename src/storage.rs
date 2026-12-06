@@ -1,11 +1,11 @@
 use crate::canonical::AgentKind;
 use crate::cleaner::{clean_user_content, format_bytes, is_system_noise};
 use crate::error::{AppError, Result};
-use crate::models::{DialogueItem, DialogueStep, ToolCall};
+use crate::models::{DialogueItem, DialogueStep, ToolCall, ToolExportMode};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -38,7 +38,19 @@ impl DialogueStore {
         Self::with_base_dir(base_dir)
     }
 
+    pub fn new_unloaded() -> Self {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let base_dir = home.join(".gemini").join("antigravity-cli");
+        Self::with_base_dir_unloaded(base_dir)
+    }
+
     pub fn with_base_dir(base_dir: PathBuf) -> Self {
+        let mut store = Self::with_base_dir_unloaded(base_dir);
+        store.refresh();
+        store
+    }
+
+    pub fn with_base_dir_unloaded(base_dir: PathBuf) -> Self {
         let brain_dir = base_dir.join("brain");
         let conv_dir = base_dir.join("conversations");
         let annot_dir = base_dir.join("annotations");
@@ -46,7 +58,7 @@ impl DialogueStore {
         let summaries_db = base_dir.join("conversation_summaries.db");
         let trash_dir = base_dir.join("trash");
 
-        let mut store = Self {
+        Self {
             base_dir,
             brain_dir,
             conv_dir,
@@ -56,9 +68,7 @@ impl DialogueStore {
             trash_dir,
             items: Vec::new(),
             trash_items: Vec::new(),
-        };
-        store.refresh();
-        store
+        }
     }
 
     pub fn items(&self, in_trash: bool) -> &[DialogueItem] {
@@ -81,8 +91,48 @@ impl DialogueStore {
         self.items.clear();
         self.trash_items.clear();
 
-        let mut conv_ids: HashSet<String> = HashSet::new();
+        let mut items = Vec::new();
+        self.scan_active_batches(64, |mut batch| {
+            items.append(&mut batch);
+            true
+        });
+        self.items = items;
+        self.items.sort_by(|a, b| {
+            let a_dt = a.created_at.as_deref().unwrap_or("0");
+            let b_dt = b.created_at.as_deref().unwrap_or("0");
+            b_dt.cmp(a_dt)
+        });
 
+        self.refresh_trash();
+    }
+
+    pub fn scan_active_batches(
+        &self,
+        batch_size: usize,
+        mut on_batch: impl FnMut(Vec<DialogueItem>) -> bool,
+    ) -> bool {
+        let conv_ids = self.active_conversation_ids();
+        let batch_size = batch_size.max(1);
+        let Some((first_id, remaining_ids)) = conv_ids.split_first() else {
+            return true;
+        };
+        if !on_batch(vec![self.load_dialogue_item(first_id, false, None)]) {
+            return false;
+        }
+        for ids in remaining_ids.chunks(batch_size) {
+            let items = ids
+                .iter()
+                .map(|id| self.load_dialogue_item(id, false, None))
+                .collect();
+            if !on_batch(items) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn active_conversation_ids(&self) -> Vec<String> {
+        let mut conv_ids: HashMap<String, SystemTime> = HashMap::new();
         if self.brain_dir.is_dir()
             && let Ok(entries) = fs::read_dir(&self.brain_dir)
         {
@@ -90,7 +140,14 @@ impl DialogueStore {
                 if entry.path().is_dir()
                     && let Ok(name) = entry.file_name().into_string()
                 {
-                    conv_ids.insert(name);
+                    let modified = entry
+                        .metadata()
+                        .and_then(|metadata| metadata.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    conv_ids
+                        .entry(name)
+                        .and_modify(|current| *current = (*current).max(modified))
+                        .or_insert(modified);
                 }
             }
         }
@@ -104,22 +161,29 @@ impl DialogueStore {
                     && ext == "db"
                     && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 {
-                    conv_ids.insert(stem.to_string());
+                    let modified = entry
+                        .metadata()
+                        .and_then(|metadata| metadata.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    conv_ids
+                        .entry(stem.to_string())
+                        .and_modify(|current| *current = (*current).max(modified))
+                        .or_insert(modified);
                 }
             }
         }
 
-        for cid in conv_ids {
-            let item = self.load_dialogue_item(&cid, false, None);
-            self.items.push(item);
-        }
-
-        self.items.sort_by(|a, b| {
-            let a_dt = a.created_at.as_deref().unwrap_or("0");
-            let b_dt = b.created_at.as_deref().unwrap_or("0");
-            b_dt.cmp(a_dt)
+        let mut conv_ids: Vec<_> = conv_ids.into_iter().collect();
+        conv_ids.sort_by(|(left_id, left_time), (right_id, right_time)| {
+            right_time
+                .cmp(left_time)
+                .then_with(|| left_id.cmp(right_id))
         });
+        conv_ids.into_iter().map(|(id, _)| id).collect()
+    }
 
+    pub fn refresh_trash(&mut self) {
+        self.trash_items.clear();
         if self.trash_dir.is_dir()
             && let Ok(entries) = fs::read_dir(&self.trash_dir)
         {
@@ -364,6 +428,12 @@ impl DialogueStore {
         use_trash: bool,
         refresh: bool,
     ) -> Result<()> {
+        if matches!(item.agent, AgentKind::Copilot | AgentKind::Opencode) {
+            return Err(AppError::General(format!(
+                "{} sessions are currently read-only; use the provider CLI to delete them",
+                item.agent.display_name()
+            )));
+        }
         let source = item
             .transcript_path
             .as_ref()
@@ -535,20 +605,26 @@ impl DialogueStore {
     }
 
     pub fn load_conversation_steps(&self, item: &DialogueItem) -> Vec<DialogueStep> {
-        if let Some(ref t_path) = item.transcript_path
+        let mut steps = if let Some(ref t_path) = item.transcript_path
             && let Ok(steps) = load_steps_from_file(t_path)
             && !steps.is_empty()
         {
-            return steps;
-        }
-
-        if item.db_path.exists()
+            steps
+        } else if item.db_path.exists()
             && let Ok(steps) = load_steps_from_db(&item.db_path)
         {
-            return steps;
+            steps
+        } else {
+            Vec::new()
+        };
+        for step in &mut steps {
+            step.content = crate::cleaner::clean_provider_content(&step.content);
         }
-
-        Vec::new()
+        steps.retain(|step| !step.content.trim().is_empty() || !step.tool_calls.is_empty());
+        if item.agent != crate::canonical::AgentKind::Antigravity {
+            steps.retain(|step| step.role != "system");
+        }
+        steps
     }
 
     pub fn export_to_markdown(
@@ -556,7 +632,54 @@ impl DialogueStore {
         item: &DialogueItem,
         target: Option<&Path>,
     ) -> Result<PathBuf> {
+        self.export_to_markdown_in_range(item, target, None)
+    }
+
+    pub fn export_to_markdown_in_range(
+        &self,
+        item: &DialogueItem,
+        target: Option<&Path>,
+        range: Option<&crate::date_range::DateRange>,
+    ) -> Result<PathBuf> {
         let steps = self.load_conversation_steps(item);
+        self.export_to_markdown_steps_in_range(item, target, range, steps)
+    }
+
+    pub fn export_to_markdown_steps_in_range(
+        &self,
+        item: &DialogueItem,
+        target: Option<&Path>,
+        range: Option<&crate::date_range::DateRange>,
+        steps: Vec<DialogueStep>,
+    ) -> Result<PathBuf> {
+        self.export_to_markdown_steps_in_range_with_mode(
+            item,
+            target,
+            range,
+            steps,
+            ToolExportMode::Full,
+        )
+    }
+
+    pub fn export_to_markdown_steps_in_range_with_mode(
+        &self,
+        item: &DialogueItem,
+        target: Option<&Path>,
+        range: Option<&crate::date_range::DateRange>,
+        mut steps: Vec<DialogueStep>,
+        tool_export_mode: ToolExportMode,
+    ) -> Result<PathBuf> {
+        let mut undated = 0;
+        if let Some(range) = range {
+            steps.retain(|step| match range.includes(step.timestamp.as_deref()) {
+                Some(included) => included,
+                None => {
+                    undated += 1;
+                    false
+                }
+            });
+            range.ensure_nonempty(steps.len(), undated)?;
+        }
         let out_path = match target {
             Some(t) => t.to_path_buf(),
             None => {
@@ -577,11 +700,22 @@ impl DialogueStore {
                     .take(40)
                     .collect();
                 let short_id: String = item.id.chars().take(8).collect();
-                out_dir.join(format!("dialogue_{}_{}.md", short_id, safe_topic))
+                let suffix = range.map(|r| format!("_{}", r.label())).unwrap_or_default();
+                out_dir.join(format!("dialogue_{}_{}{}.md", short_id, safe_topic, suffix))
             }
         };
 
-        let mut file = File::create(&out_path)?;
+        match fs::symlink_metadata(&out_path) {
+            Ok(_) => {
+                return Err(AppError::General(format!(
+                    "Destination already exists: {}",
+                    out_path.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut file = Vec::new();
 
         writeln!(
             file,
@@ -593,17 +727,41 @@ impl DialogueStore {
         writeln!(file, "- **ID:** `{}`", item.id)?;
         writeln!(file, "- **Date:** {}", item.date_str())?;
         writeln!(file, "- **Disk Size:** {}", format_bytes(item.size_bytes))?;
-        writeln!(file, "- **User Messages:** {}", item.user_msgs_count)?;
         writeln!(
             file,
-            "- **Assistant Messages:** {}\n",
-            item.model_msgs_count
+            "- **Tool details:** {}",
+            match tool_export_mode {
+                ToolExportMode::Full => "Full",
+                ToolExportMode::Compact => "Compact",
+            }
         )?;
+        if let Some(range) = range {
+            writeln!(
+                file,
+                "- **Export date range (inclusive, recorded timezone):** {}",
+                range.label()
+            )?;
+            writeln!(file, "- **Skipped missing/invalid timestamps:** {undated}")?;
+            writeln!(file, "- **Exported messages:** {}", steps.len())?;
+        }
+        let user_count = if range.is_some() {
+            steps.iter().filter(|s| s.role == "user").count()
+        } else {
+            item.user_msgs_count
+        };
+        let assistant_count = if range.is_some() {
+            steps.iter().filter(|s| s.role == "assistant").count()
+        } else {
+            item.model_msgs_count
+        };
+        writeln!(file, "- **User Messages:** {}", user_count)?;
+        writeln!(file, "- **Assistant Messages:** {}\n", assistant_count)?;
         writeln!(file, "---\n")?;
 
         for step in steps {
-            let time_str = if !step.time.is_empty() {
-                format!(" *({})*", step.time)
+            let timestamp = step.display_timestamp();
+            let time_str = if !timestamp.is_empty() {
+                format!(" *({timestamp})*")
             } else {
                 String::new()
             };
@@ -621,22 +779,52 @@ impl DialogueStore {
                         step.content
                     )?;
                 }
-                "tool_call" => writeln!(file, "### 🛠️ Tool{}\n\n{}\n", time_str, step.content)?,
+                "tool_call" => match tool_export_mode {
+                    ToolExportMode::Full => {
+                        writeln!(file, "### 🛠️ Tool{}\n\n{}\n", time_str, step.content)?
+                    }
+                    ToolExportMode::Compact => writeln!(
+                        file,
+                        "### 🛠️ Tool output omitted ({} bytes){}\n",
+                        step.content.len(),
+                        time_str
+                    )?,
+                },
                 "system" => writeln!(file, "### System{}\n\n{}\n", time_str, step.content)?,
                 _ => {}
             }
             for tc in &step.tool_calls {
-                writeln!(
-                    file,
-                    "> 🛠️ **Tool Call `{}`**{}\n\n{}\n",
-                    tc.name, time_str, tc.args
-                )?;
-                if let Some(result) = &tc.result {
-                    writeln!(file, "{}\n", result)?;
+                match tool_export_mode {
+                    ToolExportMode::Full => {
+                        writeln!(
+                            file,
+                            "> 🛠️ **Tool Call `{}`**{}\n\n```json\n{}\n```\n",
+                            tc.name,
+                            time_str,
+                            crate::cleaner::format_tool_args(&tc.args)
+                        )?;
+                        if let Some(result) = &tc.result {
+                            writeln!(
+                                file,
+                                "\n**Tool Result**\n\n```text\n{}\n```\n",
+                                crate::cleaner::format_tool_result(result)
+                            )?;
+                        }
+                    }
+                    ToolExportMode::Compact => {
+                        let details_size =
+                            tc.args.len() + tc.result.as_ref().map_or(0, |result| result.len());
+                        writeln!(
+                            file,
+                            "> 🛠️ **Tool Call `{}`**{} (details omitted: {} bytes)\n",
+                            tc.name, time_str, details_size
+                        )?;
+                    }
                 }
             }
         }
 
+        crate::atomic::write_new_file_atomic(&out_path, &file)?;
         Ok(out_path)
     }
 }
@@ -800,8 +988,9 @@ impl ParsedRawStep {
             .to_string();
         let dt = val
             .get("created_at")
-            .or_else(|| val.get("timestamp"))
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| val.get("timestamp").and_then(Value::as_str))
             .unwrap_or("");
         let created_at = if !dt.is_empty() {
             Some(dt.to_string())
@@ -911,6 +1100,25 @@ impl ParsedRawStep {
                         result: None,
                     });
                 }
+                if block["type"] == "tool_result" {
+                    tool_calls.push(ToolCall {
+                        name: block["tool_use_id"]
+                            .as_str()
+                            .unwrap_or("tool result")
+                            .to_string(),
+                        args: String::new(),
+                        result: Some(
+                            block["content"]
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| block["content"].to_string()),
+                        ),
+                    });
+                    if content.is_empty() {
+                        ssrc = "TOOL".to_string();
+                        stype = "TOOL_CALL".to_string();
+                    }
+                }
             }
         }
         if val.get("type").and_then(Value::as_str) == Some("response_item")
@@ -979,7 +1187,7 @@ impl ParsedRawStep {
                     time: self.time,
                     timestamp: self.created_at,
                     content: cleaned,
-                    tool_calls: Vec::new(),
+                    tool_calls: self.tool_calls,
                 });
             }
         } else if self.is_model() {
@@ -1030,7 +1238,7 @@ fn find_transcript_path(brain_path: &Path) -> Option<PathBuf> {
 fn extract_transcript_meta(path: &Path, meta: &mut DialogueMeta) -> Result<()> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
-    for line in reader.lines().map_while(std::result::Result::ok) {
+    for line in reader.lines().take(5000).map_while(std::result::Result::ok) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -1057,7 +1265,10 @@ fn extract_sqlite_meta(db_path: &Path, meta: &mut DialogueMeta) -> Result<()> {
     if let Ok(mut stmt) = conn.prepare("SELECT step_data FROM steps ORDER BY step_index ASC;")
         && let Ok(mut rows) = stmt.query([])
     {
-        while let Ok(Some(row)) = rows.next() {
+        for _ in 0..5000 {
+            let Ok(Some(row)) = rows.next() else {
+                break;
+            };
             let raw_json: std::result::Result<String, _> = row.get(0);
             if let Ok(text) = raw_json
                 && let Ok(val) = serde_json::from_str::<Value>(&text)
@@ -1240,6 +1451,66 @@ mod tests {
     }
 
     #[test]
+    fn derive_topic_marks_known_subagent_prompts() {
+        let (topic, is_subagent, is_empty) =
+            derive_topic("Read the conversation transcript and summarize it", 1);
+        assert!(is_subagent);
+        assert!(!is_empty);
+        assert!(topic.starts_with("[Subagent]"));
+    }
+
+    #[test]
+    fn unloaded_store_defers_initial_dialogue_scan() {
+        let fixture = Fixture::new();
+        let base_dir = fixture.0.join("antigravity");
+        let transcript = base_dir
+            .join("brain")
+            .join("session")
+            .join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(
+            transcript,
+            "{\"source\":\"USER_EXPLICIT\",\"content\":\"conversation\"}\n",
+        )
+        .unwrap();
+
+        let unloaded = DialogueStore::with_base_dir_unloaded(base_dir.clone());
+        assert!(unloaded.items.is_empty());
+
+        let loaded = DialogueStore::with_base_dir(base_dir);
+        assert_eq!(loaded.items.len(), 1);
+        assert_eq!(loaded.items[0].id, "session");
+    }
+
+    #[test]
+    fn active_dialogues_are_scanned_in_bounded_batches() {
+        let fixture = Fixture::new();
+        let base_dir = fixture.0.join("antigravity");
+        for index in 0..5 {
+            let transcript = base_dir
+                .join("brain")
+                .join(format!("session-{index}"))
+                .join("transcript.jsonl");
+            fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            fs::write(
+                transcript,
+                "{\"source\":\"USER_EXPLICIT\",\"content\":\"conversation\"}\n",
+            )
+            .unwrap();
+        }
+
+        let store = DialogueStore::with_base_dir_unloaded(base_dir);
+        let mut batch_sizes = Vec::new();
+        let completed = store.scan_active_batches(2, |items| {
+            batch_sizes.push(items.len());
+            true
+        });
+
+        assert!(completed);
+        assert_eq!(batch_sizes, vec![1, 2, 2]);
+    }
+
+    #[test]
     fn restore_refuses_active_brain_without_touching_either_copy() {
         let fixture = Fixture::new();
         let (mut store, item) = fixture.active("session_with_underscores");
@@ -1360,6 +1631,64 @@ mod tests {
         assert!(source.is_file());
         assert!(store.trash_items.is_empty());
         assert_eq!(fs::read_to_string(&agy.db_path).unwrap(), "old database");
+    }
+
+    #[test]
+    fn compact_markdown_export_omits_tool_arguments_and_results() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let item = DialogueItem::new_external(
+            "session".into(),
+            AgentKind::Universal,
+            "tool export".into(),
+            None,
+            0,
+            1,
+            0,
+            None,
+        );
+        let step = DialogueStep {
+            role: "assistant".into(),
+            time: String::new(),
+            timestamp: None,
+            content: "Finished".into(),
+            tool_calls: vec![ToolCall {
+                name: "read_file".into(),
+                args: r#"{"path":"private.rs"}"#.into(),
+                result: Some("file contents".into()),
+            }],
+        };
+        let full_path = fixture.0.join("full.md");
+        let compact_path = fixture.0.join("compact.md");
+
+        store
+            .export_to_markdown_steps_in_range_with_mode(
+                &item,
+                Some(&full_path),
+                None,
+                vec![step.clone()],
+                ToolExportMode::Full,
+            )
+            .unwrap();
+        store
+            .export_to_markdown_steps_in_range_with_mode(
+                &item,
+                Some(&compact_path),
+                None,
+                vec![step],
+                ToolExportMode::Compact,
+            )
+            .unwrap();
+
+        let full = fs::read_to_string(full_path).unwrap();
+        let compact = fs::read_to_string(compact_path).unwrap();
+        assert!(full.contains("private.rs"));
+        assert!(full.contains("file contents"));
+        assert!(compact.contains("Tool details:** Compact"));
+        assert!(compact.contains("read_file"));
+        assert!(compact.contains("details omitted"));
+        assert!(!compact.contains("private.rs"));
+        assert!(!compact.contains("file contents"));
     }
 
     #[test]

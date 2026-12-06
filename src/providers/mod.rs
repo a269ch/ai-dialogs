@@ -1,7 +1,9 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod copilot;
 pub mod grok;
+pub mod opencode;
 pub mod universal;
 
 use crate::canonical::{AgentKind, CanonicalDialogue};
@@ -17,6 +19,9 @@ pub trait DialogueProvider: Send + Sync {
     }
     fn is_available(&self) -> bool;
     fn base_dir(&self) -> Option<PathBuf>;
+    fn count_dialogues(&self) -> usize {
+        self.list_dialogues().map(|items| items.len()).unwrap_or(0)
+    }
     fn list_dialogues(&self) -> Result<Vec<DialogueItem>>;
     fn load_canonical(&self, id: &str) -> Result<CanonicalDialogue>;
     fn save_canonical(&self, dialogue: &CanonicalDialogue) -> Result<String>;
@@ -56,6 +61,14 @@ impl ProviderRegistry {
             AgentKind::Universal,
             Box::new(universal::UniversalProvider::new()),
         );
+        providers.insert(
+            AgentKind::Copilot,
+            Box::new(copilot::CopilotProvider::new()),
+        );
+        providers.insert(
+            AgentKind::Opencode,
+            Box::new(opencode::OpencodeProvider::new()),
+        );
 
         Self { providers }
     }
@@ -79,29 +92,49 @@ impl ProviderRegistry {
 
     pub fn list_all_dialogues(&self) -> Vec<DialogueItem> {
         let mut all = Vec::new();
-        for kind in AgentKind::ALL {
-            if let Some(provider) = self.providers.get(&kind)
-                && provider.is_available()
-                && let Ok(items) = provider.list_dialogues()
-            {
-                all.extend(items);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = AgentKind::ALL
+                .iter()
+                .filter_map(|kind| self.providers.get(kind))
+                .filter(|provider| provider.is_available())
+                .map(|provider| scope.spawn(move || provider.list_dialogues()))
+                .collect();
+            for handle in handles {
+                if let Ok(Ok(items)) = handle.join() {
+                    all.extend(items);
+                }
             }
-        }
+        });
         all
     }
 
     pub fn list_dialogues(&self, filter: Option<AgentKind>) -> Result<Vec<DialogueItem>> {
         let mut items = Vec::new();
-        for kind in AgentKind::ALL {
-            if filter.is_some_and(|selected| selected != kind) {
-                continue;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = AgentKind::ALL
+                .iter()
+                .copied()
+                .filter(|kind| filter.is_none_or(|selected| selected == *kind))
+                .filter_map(|kind| self.providers.get(&kind))
+                .filter(|provider| provider.is_available())
+                .map(|provider| scope.spawn(move || provider.list_dialogues()))
+                .collect();
+            let mut first_error = None;
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(provider_items)) => items.extend(provider_items),
+                    Ok(Err(error)) if first_error.is_none() => first_error = Some(error),
+                    Err(_) if first_error.is_none() => {
+                        first_error = Some(AppError::General("Provider scan panicked".to_string()));
+                    }
+                    _ => {}
+                }
             }
-            if let Some(provider) = self.get(kind)
-                && provider.is_available()
-            {
-                items.extend(provider.list_dialogues()?);
+            if let Some(error) = first_error {
+                return Err(error);
             }
-        }
+            Ok::<(), AppError>(())
+        })?;
         items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         Ok(items)
     }

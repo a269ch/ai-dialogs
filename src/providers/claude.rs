@@ -5,6 +5,7 @@ use crate::error::{AppError, Result};
 use crate::models::DialogueItem;
 use crate::providers::DialogueProvider;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -44,23 +45,40 @@ impl ClaudeProvider {
 
         if let Ok(entries) = fs::read_dir(&projects) {
             for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    if let Ok(sub_entries) = fs::read_dir(&p) {
-                        for sub in sub_entries.flatten() {
-                            let sub_p = sub.path();
-                            if sub_p.is_file()
-                                && sub_p.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                            {
-                                files.push(sub_p);
+                let project_path = entry.path();
+                if project_path.is_file()
+                    && project_path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                {
+                    files.push(project_path);
+                    continue;
+                }
+                if !project_path.is_dir() {
+                    continue;
+                }
+                if let Ok(sessions) = fs::read_dir(&project_path) {
+                    for session in sessions.flatten() {
+                        let path = session.path();
+                        if path.is_file()
+                            && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                        {
+                            files.push(path);
+                        } else if path.is_dir()
+                            && let Ok(subagents) = fs::read_dir(path.join("subagents"))
+                        {
+                            for subagent in subagents.flatten() {
+                                let path = subagent.path();
+                                if path.is_file()
+                                    && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                                {
+                                    files.push(path);
+                                }
                             }
                         }
                     }
-                } else if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                    files.push(p);
                 }
             }
         }
+        files.sort();
         files
     }
 }
@@ -76,6 +94,10 @@ impl DialogueProvider for ClaudeProvider {
 
     fn base_dir(&self) -> Option<PathBuf> {
         Some(self.base_dir.clone())
+    }
+
+    fn count_dialogues(&self) -> usize {
+        self.collect_jsonl_files().len()
     }
 
     fn list_dialogues(&self) -> Result<Vec<DialogueItem>> {
@@ -102,8 +124,9 @@ impl DialogueProvider for ClaudeProvider {
             let mut first_user_msg = String::new();
             let mut created_at = None;
             let mut user_messages = Vec::new();
+            let mut has_tool_results = false;
 
-            for line in reader.lines().map_while(std::result::Result::ok) {
+            for line in reader.lines().take(5000).map_while(std::result::Result::ok) {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -123,8 +146,12 @@ impl DialogueProvider for ClaudeProvider {
                         .unwrap_or("");
 
                     if msg_type == "user" || role == "user" {
-                        user_count += 1;
+                        has_tool_results |=
+                            val["message"]["content"].as_array().is_some_and(|blocks| {
+                                blocks.iter().any(|block| block["type"] == "tool_result")
+                            });
                         if let Some(content) = extract_claude_text(&val) {
+                            user_count += 1;
                             user_messages.push(content);
                         }
                         if first_user_msg.is_empty()
@@ -148,6 +175,14 @@ impl DialogueProvider for ClaudeProvider {
             } else {
                 "[Empty session]".to_string()
             };
+            let topic = if path
+                .components()
+                .any(|component| component.as_os_str() == "subagents")
+            {
+                format!("[Subagent] {}", topic)
+            } else {
+                topic
+            };
 
             let mut item = DialogueItem::new_external(
                 stem,
@@ -160,6 +195,7 @@ impl DialogueProvider for ClaudeProvider {
                 Some(path),
             );
             item.user_messages = user_messages;
+            item.is_empty &= !has_tool_results;
             items.push(item);
         }
 
@@ -182,6 +218,8 @@ impl DialogueProvider for ClaudeProvider {
         dialogue.updated_at = None;
         let mut stored_updated_at = None;
         let mut first_user_found = false;
+        let mut call_locations: HashMap<String, (usize, usize)> = HashMap::new();
+        let mut outputs = Vec::new();
 
         for line in reader.lines().map_while(std::result::Result::ok) {
             let trimmed = line.trim();
@@ -200,6 +238,27 @@ impl DialogueProvider for ClaudeProvider {
                 }
                 let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 let msg_obj = val.get("message");
+                if let Some(blocks) = msg_obj.and_then(|message| message["content"].as_array()) {
+                    for block in blocks.iter().filter(|block| block["type"] == "tool_result") {
+                        let content = &block["content"];
+                        let result = content
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| content.to_string());
+                        outputs.push((
+                            block["tool_use_id"].as_str().map(str::to_string),
+                            dialogue.messages.len(),
+                        ));
+                        dialogue.messages.push(CanonicalMessage {
+                            id: format!("{}-result-{}", item.id, dialogue.messages.len()),
+                            role: CanonicalRole::ToolCall,
+                            content: result,
+                            timestamp: val["timestamp"].as_str().map(str::to_string),
+                            tool_calls: Vec::new(),
+                            model: None,
+                        });
+                    }
+                }
                 let role_str = msg_obj
                     .and_then(|m| m.get("role"))
                     .and_then(|r| r.as_str())
@@ -241,6 +300,19 @@ impl DialogueProvider for ClaudeProvider {
                     .unwrap_or(&dialogue.id)
                     .to_string();
 
+                if let Some(blocks) = msg_obj.and_then(|message| message["content"].as_array()) {
+                    for (call_index, block) in blocks
+                        .iter()
+                        .filter(|block| block["type"] == "tool_use")
+                        .enumerate()
+                    {
+                        if let Some(id) = block["id"].as_str() {
+                            call_locations
+                                .insert(id.to_string(), (dialogue.messages.len(), call_index));
+                        }
+                    }
+                }
+
                 dialogue.messages.push(CanonicalMessage {
                     id: msg_id,
                     role,
@@ -255,6 +327,7 @@ impl DialogueProvider for ClaudeProvider {
             }
         }
 
+        crate::canonical::attach_tool_results(&mut dialogue.messages, call_locations, outputs);
         dialogue.updated_at = stored_updated_at.or(dialogue.updated_at);
 
         Ok(dialogue)
@@ -262,6 +335,16 @@ impl DialogueProvider for ClaudeProvider {
 
     fn save_canonical(&self, dialogue: &CanonicalDialogue) -> Result<String> {
         for message in &dialogue.messages {
+            if message.role == CanonicalRole::System {
+                return Err(AppError::General(
+                    "Claude session import cannot preserve system instructions; keep the canonical JSON or choose a provider that supports system context".into()
+                ));
+            }
+            if message.role != CanonicalRole::Assistant && !message.tool_calls.is_empty() {
+                return Err(AppError::General(
+                    "Claude tool calls must belong to assistant messages; cannot preserve this role".into(),
+                ));
+            }
             for call in &message.tool_calls {
                 claude_tool_input(&call.args)?;
             }
@@ -284,7 +367,7 @@ impl DialogueProvider for ClaudeProvider {
 
         fs::create_dir_all(&target_dir)?;
         let session_file = target_dir.join(format!("{}.jsonl", new_id));
-        let mut file = File::create_new(&session_file)?;
+        let mut bytes = Vec::new();
 
         let init_line = json!({
             "type": "mode",
@@ -293,12 +376,13 @@ impl DialogueProvider for ClaudeProvider {
             "timestamp": dialogue.created_at,
             "updated_at": dialogue.updated_at,
         });
-        writeln!(file, "{}", serde_json::to_string(&init_line)?)?;
+        writeln!(&mut bytes, "{}", serde_json::to_string(&init_line)?)?;
 
         let mut prev_uuid: Option<String> = None;
 
         for msg in &dialogue.messages {
             let current_uuid = crate::canonical::uuid_v4_simple();
+            let mut tool_results = Vec::new();
             let timestamp = msg
                 .timestamp
                 .clone()
@@ -318,19 +402,34 @@ impl DialogueProvider for ClaudeProvider {
                         "sessionId": new_id,
                     })
                 }
-                CanonicalRole::Assistant | CanonicalRole::ToolCall => {
+                CanonicalRole::ToolCall => {
+                    json!({
+                        "parentUuid":prev_uuid, "type":"user",
+                        "message":{"role":"user", "content":[{
+                            "type":"tool_result",
+                            "tool_use_id":format!("toolu_orphan_{}", crate::canonical::uuid_v4_simple()),
+                            "content":msg.content
+                        }]},
+                        "uuid":current_uuid, "timestamp":timestamp, "sessionId":new_id
+                    })
+                }
+                CanonicalRole::Assistant => {
                     let mut content_arr = Vec::new();
                     if !msg.content.is_empty() {
                         content_arr.push(json!({"type": "text", "text": msg.content}));
                     }
 
                     for tc in &msg.tool_calls {
+                        let tool_id = format!("toolu_{}", crate::canonical::uuid_v4_simple());
                         content_arr.push(json!({
                             "type": "tool_use",
-                            "id": format!("toolu_{}", crate::canonical::uuid_v4_simple()),
+                            "id": tool_id,
                             "name": tc.name,
                             "input": claude_tool_input(&tc.args)?,
                         }));
+                        if let Some(result) = &tc.result {
+                            tool_results.push(json!({"type":"tool_result", "tool_use_id":tool_id, "content":result}));
+                        }
                     }
 
                     json!({
@@ -348,10 +447,20 @@ impl DialogueProvider for ClaudeProvider {
                 _ => continue,
             };
 
-            writeln!(file, "{}", serde_json::to_string(&line_obj)?)?;
+            writeln!(&mut bytes, "{}", serde_json::to_string(&line_obj)?)?;
             prev_uuid = Some(current_uuid);
+            if !tool_results.is_empty() {
+                let result_uuid = crate::canonical::uuid_v4_simple();
+                let record = json!({
+                    "parentUuid":prev_uuid, "type":"user",
+                    "message":{"role":"user", "content":tool_results},
+                    "uuid":result_uuid, "timestamp":timestamp, "sessionId":new_id,
+                });
+                writeln!(&mut bytes, "{record}")?;
+                prev_uuid = Some(result_uuid);
+            }
         }
-
+        crate::atomic::write_new_file_atomic(&session_file, &bytes)?;
         Ok(new_id)
     }
 }
@@ -374,7 +483,8 @@ fn extract_claude_text(val: &Value) -> Option<String> {
     let msg_obj = val.get("message").unwrap_or(val);
     if let Some(c) = msg_obj.get("content") {
         if let Some(s) = c.as_str() {
-            return Some(s.to_string());
+            let cleaned = crate::cleaner::clean_provider_content(s);
+            return (!cleaned.is_empty()).then_some(cleaned);
         }
         if let Some(arr) = c.as_array() {
             let mut parts = Vec::new();
@@ -382,7 +492,7 @@ fn extract_claude_text(val: &Value) -> Option<String> {
                 if item.get("type").and_then(|t| t.as_str()) == Some("text")
                     && let Some(t) = item.get("text").and_then(|t| t.as_str())
                 {
-                    parts.push(t);
+                    parts.push(crate::cleaner::clean_provider_content(t));
                 }
             }
             if !parts.is_empty() {
@@ -551,5 +661,55 @@ mod tests {
         let items = provider.list_dialogues().unwrap();
         assert!(items[0].user_messages[0].contains("hidden keyword"));
         assert_eq!(items[0].user_messages[1], "later prompt");
+    }
+
+    #[test]
+    fn listing_discovers_and_marks_nested_subagent_transcripts() {
+        let dir = TestDir::new();
+        let provider = ClaudeProvider::with_base_dir(dir.0.clone());
+        let subagent_dir = provider
+            .projects_dir()
+            .join("project")
+            .join("parent-session")
+            .join("subagents");
+        fs::create_dir_all(&subagent_dir).unwrap();
+        let transcript = subagent_dir.join("agent-child.jsonl");
+        let records = [
+            json!({
+                "type": "user",
+                "message": {"role": "user", "content": "Inspect the requested files"}
+            }),
+            json!({
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Done"}]}
+            }),
+        ];
+        fs::write(
+            &transcript,
+            records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        assert_eq!(provider.count_dialogues(), 1);
+        let item = provider
+            .list_dialogues()
+            .unwrap()
+            .into_iter()
+            .find(|item| item.id == "agent-child")
+            .unwrap();
+        assert!(item.is_subagent);
+        assert!(item.topic.starts_with("[Subagent]"));
+        assert_eq!(
+            provider
+                .load_canonical("agent-child")
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
     }
 }

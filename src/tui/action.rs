@@ -26,6 +26,7 @@ pub enum Action {
     ViewerSearchStart,
     ViewerFindNext,
     ViewerFindPrev,
+    ToggleToolDetails,
     ViewerDelete,
     CloseViewer,
     MoveUp,
@@ -61,8 +62,10 @@ pub enum Action {
 
 pub fn map_confirm_key(key: KeyEvent) -> Option<Action> {
     match key.code {
-        KeyCode::Char('y' | 'Y') | KeyCode::Enter => Some(Action::ConfirmYes),
-        KeyCode::Char('n' | 'N' | 'q' | 'Q') | KeyCode::Esc => Some(Action::ConfirmNo),
+        KeyCode::Char('y' | 'Y') => Some(Action::ConfirmYes),
+        KeyCode::Char('n' | 'N' | 'q' | 'Q') | KeyCode::Esc | KeyCode::Enter => {
+            Some(Action::ConfirmNo)
+        }
         _ => None,
     }
 }
@@ -94,23 +97,20 @@ pub fn map_viewer_key(key: KeyEvent, is_trash: bool) -> Option<Action> {
         KeyCode::Left | KeyCode::Char('h') => Some(Action::ViewerScrollLeft(4)),
         KeyCode::Right | KeyCode::Char('l') => Some(Action::ViewerScrollRight(4)),
         KeyCode::PageUp | KeyCode::Char('b') => Some(Action::ViewerPageUp),
-        KeyCode::PageDown | KeyCode::Char(' ') => Some(Action::ViewerPageDown),
+        KeyCode::PageDown | KeyCode::Char('f' | ' ') => Some(Action::ViewerPageDown),
         KeyCode::Home | KeyCode::Char('g') => Some(Action::ViewerHome),
         KeyCode::End | KeyCode::Char('G') => Some(Action::ViewerEnd),
         KeyCode::Char('0') => Some(Action::ViewerScrollLeft(usize::MAX)),
-        KeyCode::Char('u' | 'U') => {
-            if is_trash {
-                Some(Action::Restore)
-            } else {
-                Some(Action::ViewerJumpUser)
-            }
-        }
+        KeyCode::Char('U') if is_trash => Some(Action::Restore),
+        KeyCode::Char('u') => Some(Action::ViewerJumpUser),
         KeyCode::Char('m' | 'M' | 'a' | 'A') => Some(Action::ViewerJumpAssistant),
         KeyCode::Char('/') => Some(Action::ViewerSearchStart),
         KeyCode::Char('n') => Some(Action::ViewerFindNext),
         KeyCode::Char('N') => Some(Action::ViewerFindPrev),
+        KeyCode::Char('t' | 'T') => Some(Action::ToggleToolDetails),
         KeyCode::Char('e' | 'E') => Some(Action::Export),
-        KeyCode::Char('d' | 'D' | 'x' | 'X') => Some(Action::ViewerDelete),
+        KeyCode::Char('d' | 'x' | 'X') => Some(Action::ViewerDelete),
+        KeyCode::Char('?') | KeyCode::F(1) => Some(Action::Help),
         KeyCode::Char('o' | 'O') => Some(Action::ResumeSession),
         KeyCode::Char('q' | 'Q') | KeyCode::Esc => Some(Action::CloseViewer),
         _ => None,
@@ -131,28 +131,28 @@ pub fn map_main_key(key: KeyEvent) -> Option<Action> {
     match key.code {
         KeyCode::Up | KeyCode::Char('k') => Some(Action::MoveUp),
         KeyCode::Down | KeyCode::Char('j') => Some(Action::MoveDown),
-        KeyCode::PageUp => Some(Action::PageUp),
-        KeyCode::PageDown => Some(Action::PageDown),
+        KeyCode::PageUp | KeyCode::Char('b') => Some(Action::PageUp),
+        KeyCode::PageDown | KeyCode::Char('f') => Some(Action::PageDown),
         KeyCode::Home | KeyCode::Char('g') => Some(Action::Home),
         KeyCode::End | KeyCode::Char('G') => Some(Action::End),
         KeyCode::Char(' ') => Some(Action::ToggleMark),
-        KeyCode::Char('a' | 'A') => Some(Action::ToggleMarkAll),
+        KeyCode::Char('A') => Some(Action::ToggleMarkAll),
         KeyCode::Enter | KeyCode::Char('v' | 'V') => Some(Action::OpenViewer),
         KeyCode::Char('u' | 'U') => Some(Action::Restore),
-        KeyCode::Char('d' | 'D' | 'x' | 'X') => Some(Action::Delete),
-        KeyCode::Char('b' | 'B') => Some(Action::BatchDelete),
-        KeyCode::Char('c' | 'C') => Some(Action::CleanOrEmpty),
+        KeyCode::Char('d' | 'x' | 'X') => Some(Action::Delete),
+        KeyCode::Char('D') => Some(Action::BatchDelete),
+        KeyCode::Char('C') => Some(Action::CleanOrEmpty),
         KeyCode::Char('/') => Some(Action::SearchStart),
         KeyCode::Char('s' | 'S') => Some(Action::CycleSort),
         KeyCode::Esc => Some(Action::ClearSearch),
         KeyCode::Char('t' | 'T') => Some(Action::ToggleTrash),
-        KeyCode::Tab | KeyCode::Char('f' | 'F') => Some(Action::CycleFilter),
+        KeyCode::Tab => Some(Action::CycleFilter),
         KeyCode::Char('o' | 'O') => Some(Action::ResumeSession),
-        KeyCode::Char('p' | 'P') => Some(Action::CycleProvider),
+        KeyCode::Char('a') => Some(Action::CycleProvider),
         KeyCode::Char('m' | 'M') => Some(Action::TransferStart),
         KeyCode::Char('e' | 'E') => Some(Action::Export),
         KeyCode::Char('R') | KeyCode::F(5) => Some(Action::Refresh),
-        KeyCode::Char('h' | 'H' | '?') => Some(Action::Help),
+        KeyCode::Char('h' | 'H' | '?') | KeyCode::F(1) => Some(Action::Help),
         KeyCode::Char('q' | 'Q') => Some(Action::Quit),
         _ => None,
     }
@@ -169,6 +169,52 @@ mod tests {
             modifiers: KeyModifiers::empty(),
             kind: KeyEventKind::Press,
             state: KeyEventState::empty(),
+        }
+    }
+
+    #[test]
+    fn navigation_and_destructive_shortcuts_are_distinct() {
+        for (key, list, viewer) in [
+            ('b', Action::PageUp, Action::ViewerPageUp),
+            ('f', Action::PageDown, Action::ViewerPageDown),
+            ('g', Action::Home, Action::ViewerHome),
+            ('G', Action::End, Action::ViewerEnd),
+            ('d', Action::Delete, Action::ViewerDelete),
+        ] {
+            assert_eq!(map_main_key(press(KeyCode::Char(key))), Some(list));
+            for trash in [false, true] {
+                assert_eq!(
+                    map_viewer_key(press(KeyCode::Char(key)), trash),
+                    Some(viewer)
+                );
+            }
+        }
+        assert_eq!(
+            map_main_key(press(KeyCode::Char('D'))),
+            Some(Action::BatchDelete)
+        );
+        assert_eq!(
+            map_main_key(press(KeyCode::Char('C'))),
+            Some(Action::CleanOrEmpty)
+        );
+        for key in ['B', 'c', 'F'] {
+            assert_eq!(map_main_key(press(KeyCode::Char(key))), None);
+        }
+        assert_eq!(map_main_key(press(KeyCode::Tab)), Some(Action::CycleFilter));
+        for trash in [false, true] {
+            assert_eq!(map_viewer_key(press(KeyCode::Char('D')), trash), None);
+            assert_eq!(
+                map_viewer_key(press(KeyCode::Char('u')), trash),
+                Some(Action::ViewerJumpUser)
+            );
+            assert_eq!(
+                map_viewer_key(press(KeyCode::Char('U')), trash),
+                trash.then_some(Action::Restore)
+            );
+            for key in [KeyCode::Char('?'), KeyCode::F(1)] {
+                assert_eq!(map_viewer_key(press(key), trash), Some(Action::Help));
+                assert_eq!(map_main_key(press(key)), Some(Action::Help));
+            }
         }
     }
 
@@ -194,7 +240,7 @@ mod tests {
         );
         assert_eq!(
             map_confirm_key(press(KeyCode::Enter)),
-            Some(Action::ConfirmYes)
+            Some(Action::ConfirmNo)
         );
         assert_eq!(
             map_confirm_key(press(KeyCode::Char('n'))),
@@ -237,13 +283,16 @@ mod tests {
     #[test]
     fn test_agent_actions() {
         assert_eq!(
-            map_main_key(press(KeyCode::Char('p'))),
+            map_main_key(press(KeyCode::Char('a'))),
             Some(Action::CycleProvider)
         );
         assert_eq!(
-            map_main_key(press(KeyCode::Char('P'))),
-            Some(Action::CycleProvider)
+            map_main_key(press(KeyCode::Char('A'))),
+            Some(Action::ToggleMarkAll)
         );
+        for key in ['p', 'P'] {
+            assert_eq!(map_main_key(press(KeyCode::Char(key))), None);
+        }
         assert_eq!(
             map_main_key(press(KeyCode::Char('m'))),
             Some(Action::TransferStart)

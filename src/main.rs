@@ -7,7 +7,7 @@ fn main() {
     let cli = Cli::parse();
 
     if cli.is_cli_mode() {
-        let mut store = DialogueStore::new();
+        let mut store = DialogueStore::new_unloaded();
         handle_cli(&cli, &mut store);
     } else if let Err(e) = tui::run_tui() {
         eprintln!("TUI Error: {}", e);
